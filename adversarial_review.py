@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Daily 23:00 TST Adversarial Strategy Review & Live Quantitative Proof Engine.
-Loads all personal parameters exclusively from encrypted PORTFOLIO_CONFIG_B64 secret.
-Prints zero sensitive data to stdout under GitHub Actions (GITHUB_ACTIONS=true).
+Daily 23:00 TST Adversarial Strategy Review & Live Quantitative Proof Engine + Claude Red-Team Audit.
+- Loads all personal parameters exclusively from encrypted PORTFOLIO_CONFIG_B64 secret.
+- Calls Anthropic Claude Messages API (via ANTHROPIC_API_KEY secret) to perform an independent
+  Red-Team adversarial challenge on the live quantitative evidence and current buying rules.
+- Prints ZERO sensitive data to stdout under GitHub Actions (GITHUB_ACTIONS=true).
 """
 import argparse
+import json
 import os
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import monitor_portfolio as mp
@@ -33,6 +38,68 @@ def fwd_stats(adj, idxs, horizon=60, cooldown=20):
         "avg": sum(r for r, _ in picked) / len(picked),
         "mdd": sum(m for _, m in picked) / len(picked),
     }
+
+
+def query_claude_adversarial(quant_summary, strategy_digest):
+    """Call Anthropic Claude Messages API for independent Red-Team adversarial strategy review."""
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not api_key:
+        return None, "no_key"
+
+    preferred = os.environ.get("CLAUDE_MODEL", "").strip()
+    candidate_models = [m for m in [preferred, "claude-sonnet-4-6", "claude-sonnet-4-5-20250929", "claude-3-7-sonnet-latest"] if m]
+
+    system_prompt = (
+        "你是對沖基金首席風控官（紅隊對抗式審查專家）。"
+        "請嚴格根據提供的即時市場數據、5–10年量化回測證據與現行購入策略，進行『對抗式審查』：\n"
+        "1. 【紅隊破口】指出當下市況下最危險的 1～2 個策略盲點或反例情境。\n"
+        "2. 【實證裁決】驗證目前 v3 策略哪些正確應維持、哪些應微調，必須引用提供的真實勝率／數據證明，嚴禁捏造價格或指標。\n"
+        "3. 【明日執行紀律】給出明天盤中最關鍵的一條操作紅線。\n"
+        "請用精簡繁體中文條列輸出，總字數嚴格控制在 260 字以內，適合手機推播快速閱讀。"
+    )
+    user_prompt = (
+        f"【今日量化實證與即時市況】\n{quant_summary}\n\n"
+        f"【現行 v3 購入策略規則】\n{strategy_digest}\n\n"
+        "請開始進行今晚 23:00 的紅隊對抗式審查與證明："
+    )
+
+    last_status = "err"
+    for model in candidate_models:
+        payload = {
+            "model": model,
+            "max_tokens": 550,
+            "temperature": 0.3,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.anthropic.com/v1/messages",
+            data=data,
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                blocks = resp.get("content", [])
+                text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+                if text:
+                    return text, f"ok:{model}"
+        except urllib.error.HTTPError as e:
+            last_status = f"http_{e.code}"
+            if e.code == 404:
+                continue  # Try next fallback model ID
+            break
+        except Exception:
+            last_status = "net_err"
+            break
+
+    return None, last_status
 
 
 def run_adversarial_audit(cfg):
@@ -168,13 +235,10 @@ def run_adversarial_audit(cfg):
         red_flags.append("00685L溢價超紅線")
     if drift_50 > 15.0:
         red_flags.append("0050低接價偏離>15%需動態重估")
-    red_flags.append("核心成長股(0050+VOO+科技)目前佔總資產偏低，有低點優先配置成長引擎而非高息債")
+    red_flags.append("核心成長股(0050+VOO+科技)目前佔總資產偏低(<6%)，有低點優先配置成長引擎而非高息債")
 
-    title = f"⚔️ 23:00 策略對抗式審查｜{len(red_flags)}項紅隊提醒"
-    lines = [
+    quant_lines = [
         f"⏰ {time_str}｜美債10Y {r_tnx[-1]['close']:.2f}%｜IG OAS {oas_bps:.0f}bps ({oas_src})",
-        "",
-        "【藍紅軍逐項實證裁決】",
         f"1. {verdict_50}",
         f"2. {verdict_voo}",
         f"3. {verdict_685}",
@@ -182,22 +246,52 @@ def run_adversarial_audit(cfg):
         f"5. 00713 {s713['price']:.2f}(RSI14={s713['rsi14']:.0f} vs目標{t713})｜00878 {s878['price']:.2f}(RSI14={s878['rsi14']:.0f} vs目標{t878})→達價+RSI<32雙確認(60D勝率78%)",
         f"6. {bond_verdict}",
         f"7. {fx_verdict}",
-        "",
-        "【🚩 今晚紅隊風控重點】",
     ]
+    quant_summary = "\n".join(quant_lines)
+
+    strategy_digest = (
+        f"0050: 階梯低接({', '.join(str(t['price']) for t in cs['0050']['tiers'])}) + V3地板線(-4.89%+RSI<35 / -6%+1.5x量) + 折溢價±0.3%\n"
+        f"VOO: 停泊SGOV，雙階狙擊 -15%(35%) / -20%(65%)\n"
+        f"00713/00878: 左側目標({t713}/{t878}) + RSI14<32 雙確認 + 折溢價±0.3%\n"
+        f"00685L: V3右側站回MA5(多頭軌72.7%勝率 / 恐慌軌PF2.27) + 溢價>0.8%停手 + -10%硬停損/25日時間停損\n"
+        f"GLDM: 趨勢分流(年線上回檔>=5%買；年線下等RSI14>=40且站回MA20)\n"
+        f"債券ETF: IG OAS 四色燈號(綠<120/黃120-149/橘150-199或回檔10%/紅>=200)"
+    )
+
+    claude_text, claude_status = query_claude_adversarial(quant_summary, strategy_digest)
+
+    title_suffix = "＋Claude 紅隊裁決" if claude_text else "（量化版）"
+    title = f"⚔️ 23:00 策略對抗式審查{title_suffix}｜{len(red_flags)}項提醒"
+
+    lines = [
+        f"⏰ {time_str}｜美債10Y {r_tnx[-1]['close']:.2f}%｜IG OAS {oas_bps:.0f}bps ({oas_src})",
+        "",
+        "【📊 量化實證逐項裁決】",
+    ]
+    lines.extend(quant_lines[1:])
+
+    if claude_text:
+        lines.append("\n【🤖 Claude 紅隊對抗式審查】")
+        lines.append(claude_text)
+    elif claude_status == "no_key":
+        lines.append("\n【🤖 Claude 審查】尚未設定 ANTHROPIC_API_KEY Secret（目前僅執行量化審查）")
+    else:
+        lines.append(f"\n【🤖 Claude 審查】本次 API 呼叫失敗 ({claude_status})，已自動降級為量化實證審查")
+
+    lines.append("\n【🚩 今晚紅隊風控重點】")
     for rf in red_flags:
         lines.append(f"• {rf}")
 
-    return title, "\n".join(lines), (4 if len(red_flags) >= 2 else 3), len(red_flags), time_str
+    return title, "\n".join(lines), (4 if len(red_flags) >= 2 else 3), len(red_flags), time_str, claude_status
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Daily 23:00 TST Adversarial Strategy Review")
+    parser = argparse.ArgumentParser(description="Daily 23:00 TST Adversarial Strategy Review + Claude")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     cfg = mp.load_config()
-    title, msg, prio, flag_cnt, time_str = run_adversarial_audit(cfg)
+    title, msg, prio, flag_cnt, time_str, claude_status = run_adversarial_audit(cfg)
     if not IS_CI:
         print(title)
         print(msg)
@@ -207,9 +301,9 @@ def main():
             title,
             msg,
             priority=prio,
-            tags=["crossed_swords", "shield"],
+            tags=["crossed_swords", "robot" if claude_status.startswith("ok:") else "shield"],
         )
-        print(f"[{time_str}] mode=review | status=ok | flags={flag_cnt} | ntfy_http={status}")
+        print(f"[{time_str}] mode=review | status=ok | claude={claude_status} | flags={flag_cnt} | ntfy_http={status}")
 
 
 if __name__ == "__main__":
