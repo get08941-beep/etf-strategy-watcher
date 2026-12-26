@@ -9,6 +9,7 @@ Daily 23:00 TST Pure-Quantitative Adversarial Strategy Review & Live Proof Engin
 - Prints ZERO sensitive data to stdout under GitHub Actions (GITHUB_ACTIONS=true).
 """
 import argparse
+import math
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -16,6 +17,14 @@ import monitor_portfolio as mp
 
 TW_TZ = timezone(timedelta(hours=8))
 IS_CI = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+
+# Static asset-class keywords/tickers for generic structural classification (zero personal amounts)
+_GOLD_CODES = {"GLDM", "GLD", "IAU", "IGLN", "SGOL", "BAR", "00635U"}
+_TIPS_CODES = {"SCHP", "STIP", "TIP", "VTIP", "LTPZ", "ITPS"}
+_COMMODITY_CODES = {"PDBC", "GSG", "DBC", "COMT", "BCI"}
+_GLOBAL_EQ_CODES = {"VOO", "VT", "VWRA", "VTI", "SPY", "IVV", "QQQ", "QQQM", "VXUS", "ACWI", "IWDA"}
+_CASH_CODES = {"SGOV", "BIL", "SHV", "00864B"}
+_NOMINAL_BOND_CODES = {"00687B", "00931B", "00937B", "00933B", "TLT", "IEF", "BND", "AGG", "LQD", "EDV"}
 
 
 def fwd_stats(adj, idxs, horizon=60, cooldown=20):
@@ -39,6 +48,129 @@ def fwd_stats(adj, idxs, horizon=60, cooldown=20):
     }
 
 
+def rolling_log_corr(rows_a, rows_b, window=252):
+    """Compute Pearson correlation of aligned daily log returns over the last `window` common trading days."""
+    map_a = {r["date"]: r["adj"] for r in rows_a if r.get("adj", 0) > 0}
+    map_b = {r["date"]: r["adj"] for r in rows_b if r.get("adj", 0) > 0}
+    common_dates = sorted(set(map_a.keys()) & set(map_b.keys()))
+    if len(common_dates) < 25:
+        return None
+    dates = common_dates[-(window + 1) :]
+    ra, rb = [], []
+    for i in range(1, len(dates)):
+        d0, d1 = dates[i - 1], dates[i]
+        ra.append(math.log(map_a[d1] / map_a[d0]))
+        rb.append(math.log(map_b[d1] / map_b[d0]))
+    n = len(ra)
+    if n < 20:
+        return None
+    ma = sum(ra) / n
+    mb = sum(rb) / n
+    cov = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    va = sum((x - ma) ** 2 for x in ra)
+    vb = sum((y - mb) ** 2 for y in rb)
+    if va <= 1e-18 or vb <= 1e-18:
+        return None
+    return cov / math.sqrt(va * vb)
+
+
+def build_dalio_structural_panel(cfg, live_px_map, twse_nav, fx_rates, rvoo, r_ief):
+    """
+    Dynamically evaluate four-quadrant macro exposure, nominal/credit debt load,
+    exotic-currency risk, inflation protection gap, and rolling stock-bond correlation.
+    """
+    corr_60d = rolling_log_corr(rvoo, r_ief, window=60)
+    corr_252d = rolling_log_corr(rvoo, r_ief, window=252)
+    corr_504d = rolling_log_corr(rvoo, r_ief, window=504)
+
+    buckets = {
+        "nominal_bond": 0.0,   # Long/IG nominal bonds
+        "credit_hy_em": 0.0,   # High-yield & EM debt funds
+        "balanced": 0.0,       # Balanced income funds (equity + convertibles + HY)
+        "global_eq": 0.0,      # Global / US equities
+        "tw_eq": 0.0,          # Single-country TW equities
+        "gold": 0.0,           # Non-debt hard money (Gold)
+        "tips_comm": 0.0,      # TIPS + commodities
+        "cash": 0.0,           # Short-duration T-bills / cash reserve
+    }
+    exotic_fx_twd = 0.0
+    total_twd = 0.0
+
+    for h in cfg.get("holdings", []):
+        code = str(h.get("code", "")).upper()
+        group = str(h.get("group", ""))
+        ccy = str(h.get("currency", "TWD")).upper()
+        units = float(h.get("units") or 0.0)
+        if units <= 0:
+            continue
+
+        # Prefer live TWSE or fetched Yahoo price, fall back to reference_price
+        px = None
+        if code in live_px_map and live_px_map[code]:
+            px = float(live_px_map[code])
+        elif code in twse_nav and twse_nav[code].get("market_price"):
+            px = float(twse_nav[code]["market_price"])
+        if px is None or px <= 0:
+            px = float(h.get("reference_price") or 0.0)
+        if px <= 0:
+            continue
+
+        rate = float(fx_rates.get(ccy, 1.0))
+        val_twd = units * px * rate
+        total_twd += val_twd
+
+        if ccy not in ("TWD", "USD"):
+            exotic_fx_twd += val_twd
+
+        if code in _GOLD_CODES or "黃金" in group:
+            buckets["gold"] += val_twd
+        elif code in _TIPS_CODES or code in _COMMODITY_CODES or "TIPS" in group.upper() or "抗通膨" in group or "商品" in group:
+            buckets["tips_comm"] += val_twd
+        elif code in _CASH_CODES or "短債" in group or "現金" in group:
+            buckets["cash"] += val_twd
+        elif "非投等" in group or "新興市場債" in group:
+            buckets["credit_hy_em"] += val_twd
+        elif "平衡" in group:
+            buckets["balanced"] += val_twd
+        elif code in _NOMINAL_BOND_CODES or "美債" in group or "公司債" in group or "投等債" in group:
+            buckets["nominal_bond"] += val_twd
+        elif code in _GLOBAL_EQ_CODES or "科技" in group or "美股" in group or "全球股" in group:
+            buckets["global_eq"] += val_twd
+        elif "台股" in group:
+            buckets["tw_eq"] += val_twd
+        else:
+            buckets["global_eq"] += val_twd
+
+    # Include USD reserve parked in SGOV (if configured in custom_strategies.VOO)
+    voo_reserve_usd = float(cfg.get("custom_strategies", {}).get("VOO", {}).get("reserve_usd") or 0.0)
+    if voo_reserve_usd > 0:
+        cash_add = voo_reserve_usd * float(fx_rates.get("USD", 32.5))
+        buckets["cash"] += cash_add
+        total_twd += cash_add
+
+    def pct(v):
+        return (v / total_twd * 100.0) if total_twd > 0 else 0.0
+
+    stats = {
+        "has_holdings": total_twd > 0,
+        "corr_60d": corr_60d,
+        "corr_252d": corr_252d,
+        "corr_504d": corr_504d,
+        "nominal_bond_pct": pct(buckets["nominal_bond"]),
+        "credit_hy_em_pct": pct(buckets["credit_hy_em"]),
+        "balanced_pct": pct(buckets["balanced"]),
+        "total_debt_pct": pct(buckets["nominal_bond"] + buckets["credit_hy_em"]),
+        "exotic_fx_pct": pct(exotic_fx_twd),
+        "global_eq_pct": pct(buckets["global_eq"]),
+        "tw_eq_pct": pct(buckets["tw_eq"]),
+        "total_eq_pct": pct(buckets["global_eq"] + buckets["tw_eq"]),
+        "gold_pct": pct(buckets["gold"]),
+        "inflation_pct": pct(buckets["gold"] + buckets["tips_comm"]),
+        "cash_pct": pct(buckets["cash"]),
+    }
+    return stats
+
+
 def run_adversarial_audit(cfg):
     now_tw = datetime.now(TW_TZ)
     time_str = now_tw.strftime("%Y-%m-%d %H:%M TST")
@@ -57,8 +189,20 @@ def run_adversarial_audit(cfg):
     r_jpy, _ = mp.fetch_series(cfg["fx_symbols"]["JPY"], "5y")
     r_tnx, _ = mp.fetch_series(cfg["macro_symbols"]["US10Y"], "1y")
     r_lqd, _ = mp.fetch_series(cfg["macro_symbols"]["IG_BOND_ETF"], "1y")
-    r_ief, _ = mp.fetch_series(cfg["macro_symbols"]["UST_7_10Y_ETF"], "1y")
+    r_ief, _ = mp.fetch_series(cfg["macro_symbols"]["UST_7_10Y_ETF"], "2y")
     twse_nav = mp.fetch_twse_etf_nav()
+
+    # Fetch live FX rates for all configured currencies (used by Dalio structural X-ray)
+    fx_rates = {"TWD": 1.0, "USD": r_usd[-1]["close"], "JPY": r_jpy[-1]["close"]}
+    for cur, sym in cfg.get("fx_symbols", {}).items():
+        if not sym or cur in fx_rates:
+            continue
+        try:
+            fx_rows, _ = mp.fetch_series(sym, "1mo")
+            if fx_rows:
+                fx_rates[cur] = fx_rows[-1]["close"]
+        except Exception:
+            pass
 
     oas_bps, oas_src = mp.get_ig_oas(cfg, r_lqd, r_ief)
 
@@ -165,12 +309,56 @@ def run_adversarial_audit(cfg):
     else:
         bond_verdict = f"🟢 債券綠燈({oas_bps:.0f}bps, {oas_src})｜投等債回檔 {worst_ig_dd:+.1f}%｜抱穩領息、買短不買長"
 
-    # 6. Red-Team Flags & Deterministic Next-Day Action Discipline
+    # 6. Dalio Structural Risk Panel (Four-Quadrant X-Ray + Stock-Bond Correlation)
+    live_px_map = {
+        "0050": c50[-1],
+        "VOO": rvoo[-1]["close"],
+        "00685L": s685_now["price"],
+        "GLDM": rgld[-1]["close"],
+        "00713": s713["price"],
+        "00878": s878["price"],
+        "00937B": s937["price"],
+        "00933B": s933["price"],
+    }
+    dalio = build_dalio_structural_panel(cfg, live_px_map, twse_nav, fx_rates, rvoo, r_ief)
+    c60 = dalio["corr_60d"]
+    c252 = dalio["corr_252d"]
+    c504 = dalio["corr_504d"]
+    c60_s = f"{c60:+.2f}" if c60 is not None else "N/A"
+    c252_s = f"{c252:+.2f}" if c252 is not None else "N/A"
+    c504_s = f"{c504:+.2f}" if c504 is not None else "N/A"
+
+    corr_pos_danger = (c252 is not None and c252 >= 0.30) or (c60 is not None and c60 >= 0.35)
+    if corr_pos_danger:
+        corr_verdict = f"🚨 股債相關性翻正警戒（60D {c60_s} / 1Y {c252_s} / 2Y {c504_s}）→ 長債對沖失效（2022 雙殺機制），嚴禁追長債或加槓桿"
+    elif c252 is not None and c252 > 0.0:
+        corr_verdict = f"🟡 股債相關性偏正（60D {c60_s} / 1Y {c252_s} / 2Y {c504_s}）→ 長債保護力減弱，須靠黃金/TIPS補通膨腿"
+    else:
+        corr_verdict = f"🟢 股債維持負相關（60D {c60_s} / 1Y {c252_s} / 2Y {c504_s}）→ 長債具通縮保護力"
+
+    # 7. Red-Team Flags & Deterministic Next-Day Action Discipline
     red_flags = []
     next_actions = []
+    if corr_pos_danger:
+        red_flags.append(f"股債相關性翻正(60D {c60_s} / 1Y {c252_s})，防 2022 式股債雙殺，禁追長債")
+    if dalio["has_holdings"]:
+        if dalio["total_debt_pct"] >= 60.0:
+            red_flags.append(
+                f"名義長債+信用債佔比 {dalio['total_debt_pct']:.1f}%（長債 {dalio['nominal_bond_pct']:.1f}%＋高收/新興 {dalio['credit_hy_em_pct']:.1f}%）嚴重偏重"
+            )
+        if dalio["exotic_fx_pct"] >= 5.0:
+            red_flags.append(f"雜幣避險基金（ZAR/AUD/NZD/JPY）佔 {dalio['exotic_fx_pct']:.1f}%，匯損與高內扣費拖累")
+        if dalio["inflation_pct"] < 15.0 or dalio["gold_pct"] < 8.0:
+            red_flags.append(
+                f"通膨象限嚴重缺口：黃金 {dalio['gold_pct']:.1f}%（目標10–15%）、抗通膨合計 {dalio['inflation_pct']:.1f}%（缺 TIPS）"
+            )
+        if dalio["global_eq_pct"] < 15.0:
+            red_flags.append(f"全球股市倉位僅 {dalio['global_eq_pct']:.1f}%（台股 {dalio['tw_eq_pct']:.1f}%），區域過於集中且成長腿偏薄")
+    else:
+        red_flags.append("核心成長股佔總資產偏低，出現買點時資金優先打入全球股/0050")
+
     if gld_falling_knife:
-        red_flags.append(f"GLDM 破年線且低於月線(${ma20_g:.2f})，嚴禁盲目接刀")
-        next_actions.append(f"GLDM 站回 ${ma20_g:.2f} 前按兵不動")
+        red_flags.append(f"GLDM 破年線且低於月線(${ma20_g:.2f})，暫避單筆盲目抄底（但保險底倉宜改定期定額建置）")
     if not in_bull_50:
         red_flags.append("0050 位於季線下，00685L 嚴守右側站回 MA5 且不接左手刀")
     if usd_now >= usd_caution:
@@ -179,16 +367,34 @@ def run_adversarial_audit(cfg):
         red_flags.append("00685L 溢價破 0.8% 紅線，明日強制停手")
     if drift_50 > 15.0:
         red_flags.append(f"0050 限價 {t2_50} 偏離現價 >15%，週末檢視是否上調")
-    red_flags.append("核心成長股佔總資產仍偏低(<6%)，出現買點時資金優先打入 0050/VOO")
 
+    # Deterministic next-day actions anchored to macro causality
+    if dalio["has_holdings"] and oas_bps < lv["yellow_min"] and (dalio["exotic_fx_pct"] >= 3.0 or dalio["credit_hy_em_pct"] >= 5.0):
+        next_actions.append(
+            f"IG OAS 綠燈({oas_bps:.0f}bps，信用定價偏貴)→按重整優先序分批撤出雜幣/高收債基，資金導流至 GLDM 與 TIPS"
+        )
+    if dalio["has_holdings"] and dalio["gold_pct"] < 8.0:
+        next_actions.append(
+            f"黃金實持 {dalio['gold_pct']:.1f}%（目標 10–15% 保險），採定期分批建立 GLDM 底倉而非全靠技術面卡關"
+        )
     if drift_50 <= 3.0:
-        next_actions.append(f"0050 逼近 {t2_50}（差{drift_50:+.1f}%），備妥 10.8 萬低接並核對折溢價±0.3%")
+        next_actions.append(f"0050 逼近 {t2_50}（差{drift_50:+.1f}%），核對折溢價±0.3%後依階梯低接")
     else:
         next_actions.append(f"0050({c50[-1]:.2f}→{t2_50}) 與 00713({s713['price']:.2f}→{t713}) 未到價前維持場外守候、不追高")
 
-    title = f"⚔️ 23:00 量化對抗式審查｜{len(red_flags)}項紅隊提醒"
+    title = f"⚔️ 23:00 量化對抗＋達里歐結構審查｜{len(red_flags)}項紅隊提醒"
     lines = [
         f"⏰ {time_str}｜美債10Y {r_tnx[-1]['close']:.2f}%｜IG OAS {oas_bps:.0f}bps ({oas_src})",
+        "",
+        "【🧭 達里歐四象限與結構 X 光（動態重算）】",
+        f"• {corr_verdict}",
+    ]
+    if dalio["has_holdings"]:
+        lines.extend([
+            f"• 債務與信用：名義長債/投等 {dalio['nominal_bond_pct']:.1f}%｜高收/新興債 {dalio['credit_hy_em_pct']:.1f}%｜平衡基金 {dalio['balanced_pct']:.1f}%（雜幣曝險 {dalio['exotic_fx_pct']:.1f}%）",
+            f"• 成長與抗通膨：全球股 {dalio['global_eq_pct']:.1f}%｜台股 {dalio['tw_eq_pct']:.1f}%｜黃金 {dalio['gold_pct']:.1f}%｜TIPS+商品 {dalio['inflation_pct'] - dalio['gold_pct']:.1f}%｜短債現金 {dalio['cash_pct']:.1f}%",
+        ])
+    lines.extend([
         "",
         "【📊 藍紅軍實證裁決（5–10年數據動態重算）】",
         f"1. {verdict_50}",
@@ -200,7 +406,7 @@ def run_adversarial_audit(cfg):
         f"7. {fx_verdict}",
         "",
         "【🚩 今晚紅隊風控重點】",
-    ]
+    ])
     for rf in red_flags:
         lines.append(f"• {rf}")
     lines.append("\n【🎯 明日執行紀律】")
