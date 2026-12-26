@@ -1,0 +1,25 @@
+{
+  "base_currency": "TWD",
+  "ntfy": {
+    "server": "https://ntfy.sh",
+    "topic": ""
+  },
+  "fx_symbols": {
+    "TWD": null,
+    "USD": "TWD=X",
+    "JPY": "JPYTWD=X"
+  },
+  "macro_symbols": {
+    "US10Y": "^TNX",
+    "IG_BOND_ETF": "LQD",
+    "UST_7_10Y_ETF": "IEF"
+  },
+  "credit_spread": {
+    "anchor_date": "2026-01-01",
+    "anchor_ig_oas_bps": 100.0,
+    "levels_bps": {"green_max": 119, "yellow_min": 120, "orange_min": 150, "red_min": 200},
+    "bond_etf_drawdown_orange_pct": -10.0
+  },
+  "custom_strategies": {},
+  "holdings": []
+}

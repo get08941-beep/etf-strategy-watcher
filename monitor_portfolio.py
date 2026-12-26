@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""
+Generic Quantitative ETF & Mutual Fund Signal Monitor with NTFY Push Notifications.
+All personal holdings, target levels, and NTFY topic are loaded exclusively from
+encrypted environment secrets (PORTFOLIO_CONFIG_B64, NTFY_TOPIC, NTFY_TOKEN).
+When running under GitHub Actions (GITHUB_ACTIONS=true), zero sensitive data is
+printed to stdout and deduplication keys are SHA-256 hashed.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_CONFIG_PATH = os.path.join(BASE_DIR, "portfolio.json")
+STATE_PATH = os.path.join(BASE_DIR, "alert_state.json")
+TW_TZ = timezone(timedelta(hours=8))
+IS_CI = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+
+
+def load_config():
+    b64 = os.environ.get("PORTFOLIO_CONFIG_B64", "").strip()
+    if b64:
+        raw = base64.b64decode(b64).decode("utf-8")
+        return json.loads(raw)
+    if os.path.exists(LOCAL_CONFIG_PATH):
+        with open(LOCAL_CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    raise RuntimeError("Missing PORTFOLIO_CONFIG_B64 secret or local portfolio.json")
+
+
+def load_state():
+    if not os.path.exists(STATE_PATH):
+        return {"hashes": {}}
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if "hashes" in data else {"hashes": {}}
+
+
+def save_state(state):
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def hash_key(raw_key):
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:20]
+
+
+def http_get_text(url, timeout=15, retries=2):
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+    raise last_err
+
+
+def fetch_twse_etf_nav():
+    """Fetch official TWSE real-time ETF market price, estimated NAV, and premium/discount (%)."""
+    result = {}
+    try:
+        raw = http_get_text("https://mis.twse.com.tw/stock/data/all_etf.txt", timeout=12, retries=1)
+        data = json.loads(raw)
+        for block in data.get("a1", []):
+            for item in block.get("msgArray", []):
+                code = str(item.get("a", "")).strip()
+                if not code:
+                    continue
+                try:
+                    mkt = float(item["e"]) if item.get("e") not in (None, "", "-") else None
+                    nav = float(item["f"]) if item.get("f") not in (None, "", "-") else None
+                    prem = float(item["g"]) if item.get("g") not in (None, "", "-") else None
+                except (ValueError, TypeError):
+                    continue
+                result[code] = {
+                    "market_price": mkt,
+                    "est_nav": nav,
+                    "premium_pct": prem,
+                    "date": item.get("i", ""),
+                    "time": item.get("j", ""),
+                }
+    except Exception:
+        pass
+    return result
+
+
+def fetch_fred_ig_oas():
+    """Fetch official ICE BofA US Corporate Index OAS (BAMLC0A0CM) in bps from FRED."""
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%d")
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLC0A0CM&cosd={since}"
+        csv_txt = http_get_text(url, timeout=8, retries=1)
+        for line in reversed(csv_txt.strip().splitlines()):
+            parts = line.strip().split(",")
+            if len(parts) == 2 and parts[1] not in ("", ".") and parts[0] != "observation_date":
+                return round(float(parts[1]) * 100.0, 1), parts[0]
+    except Exception:
+        pass
+    return None, None
+
+
+def fetch_series(symbol, range_str="1y", ref_price=None):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?range={range_str}&interval=1d"
+    data = json.loads(http_get_text(url, timeout=15, retries=2))
+    res = data["chart"]["result"][0]
+    meta = res["meta"]
+    ts = res.get("timestamp", [])
+    q = res["indicators"]["quote"][0]
+    closes = q.get("close", [])
+    highs = q.get("high", [])
+    lows = q.get("low", [])
+    vols = q.get("volume", [])
+    adj = res["indicators"].get("adjclose", [{}])[0].get("adjclose", closes)
+    is_zac = meta.get("currency") == "ZAc"
+
+    rows = []
+    for i, t in enumerate(ts):
+        c = closes[i] if i < len(closes) else None
+        a = adj[i] if i < len(adj) else c
+        h = highs[i] if i < len(highs) else c
+        l = lows[i] if i < len(lows) else c
+        v = vols[i] if i < len(vols) and vols[i] is not None else 0
+        if c is None or c <= 0:
+            continue
+        if a is None or a <= 0:
+            a = c
+        if h is None or h <= 0:
+            h = c
+        if l is None or l <= 0:
+            l = c
+        if is_zac and ref_price is not None:
+            if c > ref_price * 10.0:
+                c /= 100.0
+            if a > ref_price * 10.0:
+                a /= 100.0
+            if h > ref_price * 10.0:
+                h /= 100.0
+            if l > ref_price * 10.0:
+                l /= 100.0
+        dt = datetime.fromtimestamp(t, tz=TW_TZ).strftime("%Y-%m-%d")
+        rows.append({"date": dt, "close": c, "adj": a, "high": h, "low": l, "vol": float(v)})
+
+    dedup = {}
+    for row in rows:
+        dedup[row["date"]] = row
+    out = [dedup[k] for k in sorted(dedup.keys())]
+
+    live_px = meta.get("regularMarketPrice")
+    if live_px is not None and live_px > 0:
+        if is_zac and ref_price is not None and live_px > ref_price * 10.0:
+            live_px /= 100.0
+        live_ts = meta.get("regularMarketTime")
+        if live_ts:
+            live_dt = datetime.fromtimestamp(live_ts, tz=TW_TZ).strftime("%Y-%m-%d")
+            if out and out[-1]["date"] == live_dt:
+                ratio = live_px / out[-1]["close"] if out[-1]["close"] else 1.0
+                out[-1]["close"] = live_px
+                out[-1]["adj"] *= ratio
+                out[-1]["high"] = max(out[-1]["high"], live_px)
+                out[-1]["low"] = min(out[-1]["low"], live_px)
+            elif out and live_dt > out[-1]["date"]:
+                ratio = live_px / out[-1]["close"] if out[-1]["close"] else 1.0
+                out.append({
+                    "date": live_dt,
+                    "close": live_px,
+                    "adj": out[-1]["adj"] * ratio,
+                    "high": live_px,
+                    "low": live_px,
+                    "vol": float(meta.get("regularMarketVolume") or 0),
+                })
+    return out, meta
+
+
+def sma(vals, n):
+    out = [None] * len(vals)
+    s = 0.0
+    for i, v in enumerate(vals):
+        s += v
+        if i >= n:
+            s -= vals[i - n]
+        if i >= n - 1:
+            out[i] = s / n
+    return out
+
+
+def rsi_wilder(vals, n=14):
+    out = [None] * len(vals)
+    if len(vals) <= n:
+        return out
+    gains = [max(vals[i] - vals[i - 1], 0.0) for i in range(1, n + 1)]
+    losses = [max(vals[i - 1] - vals[i], 0.0) for i in range(1, n + 1)]
+    avg_g, avg_l = sum(gains) / n, sum(losses) / n
+    out[n] = 100.0 if avg_l == 0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l)
+    for i in range(n + 1, len(vals)):
+        d = vals[i] - vals[i - 1]
+        avg_g = (avg_g * (n - 1) + max(d, 0.0)) / n
+        avg_l = (avg_l * (n - 1) + max(-d, 0.0)) / n
+        out[i] = 100.0 if avg_l == 0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l)
+    return out
+
+
+def bollinger(vals, n=20, num_std=2.0):
+    mid = sma(vals, n)
+    upper = [None] * len(vals)
+    lower = [None] * len(vals)
+    zscore = [None] * len(vals)
+    for i in range(n - 1, len(vals)):
+        w = vals[i - n + 1 : i + 1]
+        m = mid[i]
+        sd = math.sqrt(sum((x - m) ** 2 for x in w) / n)
+        upper[i] = m + num_std * sd
+        lower[i] = m - num_std * sd
+        zscore[i] = (vals[i] - m) / sd if sd > 1e-12 else 0.0
+    return mid, upper, lower, zscore
+
+
+def calc_snapshot(rows):
+    close = [r["close"] for r in rows]
+    adj = [r["adj"] for r in rows]
+    high = [r["high"] for r in rows]
+    low = [r["low"] for r in rows]
+    vol = [r["vol"] for r in rows]
+
+    ma5_p = sma(close, 5)
+    ma20_p = sma(close, 20)
+    _, bb_up_p, bb_lo_p, _ = bollinger(close, 20, 2.0)
+
+    ma10 = sma(adj, 10)
+    ma20 = sma(adj, 20)
+    ma60 = sma(adj, 60)
+    ma200 = sma(adj, 200)
+    rsi2 = rsi_wilder(adj, 2)
+    rsi14 = rsi_wilder(adj, 14)
+    _, bb_up, bb_lo, z20 = bollinger(adj, 20, 2.0)
+
+    i = len(rows) - 1
+    prev_close = close[i - 1] if i >= 1 else close[i]
+    day_chg_pct = (close[i] / prev_close - 1.0) * 100.0 if prev_close else 0.0
+
+    vol_window = [v for v in vol[max(0, i - 20) : i] if v > 0]
+    avg_vol20 = sum(vol_window) / len(vol_window) if vol_window else 0.0
+    vol_ratio = (vol[i] / avg_vol20) if avg_vol20 > 0 else 0.0
+
+    hi_52w = max(high[-252:]) if high else close[i]
+    hi_120d = max(high[-120:]) if high else close[i]
+    hi_60d = max(high[-60:]) if high else close[i]
+    lo_20d = min(low[-20:]) if low else close[i]
+    dd_52w_pct = (close[i] / hi_52w - 1.0) * 100.0
+    dd_120d_pct = (close[i] / hi_120d - 1.0) * 100.0
+    dd_60d_pct = (close[i] / hi_60d - 1.0) * 100.0
+    bias20_pct = ((close[i] / ma20_p[i]) - 1.0) * 100.0 if ma20_p[i] else 0.0
+
+    recent_b20 = [((close[k] / ma20_p[k]) - 1.0) * 100.0 for k in range(max(0, i - 5), i + 1) if ma20_p[k]]
+    min_bias20_5d = min(recent_b20) if recent_b20 else bias20_pct
+    recent_r14_5 = [rsi14[k] for k in range(max(0, i - 5), i + 1) if rsi14[k] is not None]
+    recent_r14_15 = [rsi14[k] for k in range(max(0, i - 15), i + 1) if rsi14[k] is not None]
+
+    return {
+        "date": rows[i]["date"],
+        "price": close[i],
+        "prev_close": prev_close,
+        "adj": adj[i],
+        "high": high[i],
+        "low": low[i],
+        "prev_low": low[i - 1] if i >= 1 else low[i],
+        "vol": vol[i],
+        "avg_vol20": avg_vol20,
+        "vol_ratio": vol_ratio,
+        "day_chg_pct": day_chg_pct,
+        "ma5_p": ma5_p[i],
+        "ma5_p_prev": ma5_p[i - 1] if i >= 1 else None,
+        "ma20_p": ma20_p[i],
+        "bb_up_p": bb_up_p[i],
+        "bb_lo_p": bb_lo_p[i],
+        "bias20_pct": bias20_pct,
+        "min_bias20_5d": min_bias20_5d,
+        "hi_52w": hi_52w,
+        "hi_120d": hi_120d,
+        "hi_60d": hi_60d,
+        "lo_20d": lo_20d,
+        "dd_52w_pct": dd_52w_pct,
+        "dd_120d_pct": dd_120d_pct,
+        "dd_60d_pct": dd_60d_pct,
+        "ma10": ma10[i],
+        "ma20": ma20[i],
+        "ma60": ma60[i],
+        "ma200": ma200[i],
+        "ma20_prev": ma20[i - 1] if i >= 1 else None,
+        "ma60_prev": ma60[i - 1] if i >= 1 else None,
+        "rsi2": rsi2[i],
+        "rsi14": rsi14[i],
+        "rsi14_prev": rsi14[i - 1] if i >= 1 else None,
+        "min_rsi14_5d": min(recent_r14_5) if recent_r14_5 else (rsi14[i] or 50.0),
+        "min_rsi14_15d": min(recent_r14_15) if recent_r14_15 else (rsi14[i] or 50.0),
+        "bb_lo": bb_lo[i],
+        "bb_up": bb_up[i],
+        "z20": z20[i],
+    }
+
+
+def get_ig_oas(cfg, lqd_rows, ief_rows):
+    fred_bps, fred_date = fetch_fred_ig_oas()
+    if fred_bps is not None:
+        return fred_bps, f"FRED {fred_date}"
+
+    cs = cfg["credit_spread"]
+    anchor_date = cs["anchor_date"]
+    anchor_bps = float(cs["anchor_ig_oas_bps"])
+    d_lqd = float(cs.get("lqd_duration", 8.3))
+    d_ief = float(cs.get("ief_duration", 7.2))
+    dur_ratio = d_lqd / d_ief
+
+    lqd_anchor = next((r["adj"] for r in reversed(lqd_rows) if r["date"] <= anchor_date), lqd_rows[-1]["adj"])
+    ief_anchor = next((r["adj"] for r in reversed(ief_rows) if r["date"] <= anchor_date), ief_rows[-1]["adj"])
+    lqd_ret = math.log(lqd_rows[-1]["adj"] / lqd_anchor) if lqd_anchor > 0 else 0.0
+    ief_ret = math.log(ief_rows[-1]["adj"] / ief_anchor) if ief_anchor > 0 else 0.0
+    delta_bps = -((lqd_ret - dur_ratio * ief_ret) / d_lqd) * 10000.0
+    return round(max(30.0, anchor_bps + delta_bps), 1), "LQD/IEF估算"
+
+
+def prem_str(twse_nav, code, max_abs=None):
+    info = twse_nav.get(code)
+    if not info or info.get("premium_pct") is None:
+        return "折溢價N/A", None
+    p = info["premium_pct"]
+    tag = ""
+    if max_abs is not None:
+        tag = "✅" if abs(p) <= max_abs else f"⚠️超±{max_abs:.1f}%"
+    return f"折溢價{p:+.2f}%{tag}", p
+
+
+def holding_units(cfg, code):
+    return sum(float(h["units"]) for h in cfg.get("holdings", []) if h["code"] == code)
+
+
+def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
+    alerts = []
+    cs = cfg.get("custom_strategies", {})
+
+    # 1. Core TW index ETF (e.g. 0050)
+    if "0050" in cs and "0050" in snaps:
+        s50, c50 = snaps["0050"], cs["0050"]
+        p50_txt, _ = prem_str(twse_nav, "0050", c50.get("max_abs_premium_pct"))
+        matched_tier = None
+        for t in sorted(c50.get("tiers", []), key=lambda x: x["price"]):
+            if s50["price"] <= t["price"]:
+                matched_tier = t
+                break
+        if matched_tier:
+            shares_note = f"買 {matched_tier['shares']:,} 股（約 {matched_tier['est_twd']/10000:.1f} 萬）" if matched_tier.get("shares") else "股災大額加碼區"
+            alerts.append({
+                "level": 5, "key_suffix": f"0050:TIER_{matched_tier['price']}", "code": "0050",
+                "headline": f"🔥 0050 到價觸發【{matched_tier['tier']}】≤ {matched_tier['price']}",
+                "detail": f"現價 {s50['price']:.2f}（{p50_txt}）｜計畫：{shares_note}",
+            })
+        elif c50.get("tiers"):
+            t2 = c50["tiers"][0]
+            dist_pct = (s50["price"] / t2["price"] - 1.0) * 100.0
+            if 0 < dist_pct <= c50.get("near_alert_pct", 1.5):
+                alerts.append({
+                    "level": 3, "key_suffix": "0050:NEAR_T2", "code": "0050",
+                    "headline": f"👀 0050 接近【{t2['tier']}】{t2['price']}（差 {dist_pct:.2f}%）",
+                    "detail": f"現價 {s50['price']:.2f}（{p50_txt}），準備低接 {t2['shares']:,} 股",
+                })
+
+        if s50["bias20_pct"] <= c50.get("deep_floor_bias20_pct", -6.0) and s50["vol_ratio"] >= c50.get("deep_floor_vol_mult", 1.5):
+            alerts.append({
+                "level": 5, "key_suffix": "0050:DEEP_FLOOR_VOL", "code": "0050",
+                "headline": "🚨 0050 深度抄底加強訊號【月乖離≤-6%＋1.5x爆量】(120D勝率90%)！",
+                "detail": f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、量比 {s50['vol_ratio']:.2f}x｜{p50_txt}",
+            })
+        elif s50["bias20_pct"] <= c50.get("floor_bias20_min_pct", -4.89) and s50["rsi14"] is not None and s50["rsi14"] < c50.get("floor_rsi14_max", 35.0):
+            alerts.append({
+                "level": 4, "key_suffix": "0050:FLOOR_RSI", "code": "0050",
+                "headline": "🟢 0050 地板線＋RSI超賣訊號（120D勝率76.9%）",
+                "detail": f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、RSI14={s50['rsi14']:.1f}<35｜{p50_txt}",
+            })
+
+    # 2. High-dividend target ETFs (00713, 00878)
+    for div_code in ("00713", "00878"):
+        if div_code not in cs or div_code not in snaps:
+            continue
+        sd, cd = snaps[div_code], cs[div_code]
+        pd_txt, _ = prem_str(twse_nav, div_code, cd.get("max_abs_premium_pct"))
+        for tp in sorted(cd.get("target_prices", []), key=lambda x: x["price"]):
+            if sd["price"] <= tp["price"]:
+                rsi_ok = sd["rsi14"] is not None and sd["rsi14"] < cd.get("confirm_rsi14", 32.0)
+                rsi_bonus = f"＋✅RSI14={sd['rsi14']:.1f}<32雙確認(60D勝率77.8%)" if rsi_ok else f"（RSI14={sd['rsi14']:.1f}，建議小批分進）"
+                rem_lots = cd.get("nhi_safe_max_lots", 0) - cd.get("held_lots", 0)
+                alerts.append({
+                    "level": 5 if rsi_ok else 4, "key_suffix": f"{div_code}:TGT_{tp['price']}", "code": div_code,
+                    "headline": f"🔥 {div_code} 到價觸發【{tp['label']}】≤ {tp['price']}",
+                    "detail": f"現價 {sd['price']:.2f}（{pd_txt}）｜免二代健保尚有 {rem_lots} 張空間 {rsi_bonus}",
+                })
+                break
+        else:
+            if cd.get("target_prices"):
+                t1 = cd["target_prices"][0]["price"]
+                dist = (sd["price"] / t1 - 1.0) * 100.0
+                if 0 < dist <= 1.5:
+                    alerts.append({
+                        "level": 3, "key_suffix": f"{div_code}:NEAR_T1", "code": div_code,
+                        "headline": f"👀 {div_code} 接近左側目標價 {t1}（差 {dist:.2f}%）",
+                        "detail": f"現價 {sd['price']:.2f}（{pd_txt}）｜RSI14={sd['rsi14']:.1f}",
+                    })
+
+    # 3. Satellite active income ETF (00406A)
+    if "00406A" in cs and "00406A" in snaps:
+        s406, c406 = snaps["00406A"], cs["00406A"]
+        p406_txt, p406 = prem_str(twse_nav, "00406A")
+        val_406 = holding_units(cfg, "00406A") * s406["price"]
+        pct_total = (val_406 / total_twd * 100.0) if total_twd > 0 else 0.0
+        if p406 is not None and p406 > c406.get("no_chase_premium_pct", 1.0):
+            alerts.append({
+                "level": 4, "key_suffix": "00406A:PREM_HIGH", "code": "00406A",
+                "headline": f"🛑 00406A 盤中溢價紅線 ({p406:+.2f}% > +1.0%) 絕不追價",
+                "detail": f"現價 {s406['price']:.2f}｜佔總資產 {pct_total:.2f}%（上限 3%～5%）",
+            })
+        if pct_total > c406.get("max_total_asset_pct", 5.0):
+            alerts.append({
+                "level": 4, "key_suffix": "00406A:WEIGHT_CAP", "code": "00406A",
+                "headline": f"⚠️ 00406A 比重超過總資產上限 ({pct_total:.2f}% > 5%)",
+                "detail": f"目前市值 NT${val_406:,.0f}，建議維持不加碼領息或適度平衡",
+            })
+        if is_friday and c406.get("friday_tdcc_reminder"):
+            alerts.append({
+                "level": 3, "key_suffix": "00406A:FRIDAY_TDCC", "code": "00406A",
+                "headline": "📅 週五提醒：檢視 00406A TDCC 千張大戶籌碼",
+                "detail": f"現價 {s406['price']:.2f}（{p406_txt}）｜目前佔總資產 {pct_total:.2f}%（安全區 3%～5%）",
+            })
+
+    # 4. Tactical leveraged swing ETF (00685L)
+    if "00685L" in cs and "00685L" in snaps and "0050" in snaps:
+        s685, c685, s50 = snaps["00685L"], cs["00685L"], snaps["0050"]
+        p685_txt, p685 = prem_str(twse_nav, "00685L")
+        prem_blocked = (p685 is not None and p685 > c685.get("hard_stop_premium_pct", 0.80))
+        prem_warn = (p685 is not None and p685 > c685.get("safe_premium_pct", 0.50))
+        prem_note = (
+            f"🛑溢價{p685:+.2f}%>0.8%強制停手！" if prem_blocked
+            else (f"⚠️溢價{p685:+.2f}%超0.5%安全線" if prem_warn else p685_txt)
+        )
+        reclaim_ma5 = (
+            s685["ma5_p"] is not None
+            and s685["ma5_p_prev"] is not None
+            and s685["price"] > s685["ma5_p"]
+            and s685["prev_close"] <= s685["ma5_p_prev"]
+        )
+        if s50["ma60"] and s50["adj"] > s50["ma60"] and s50["min_bias20_5d"] <= c685.get("track_a_0050_bias20_pct", -3.0) and reclaim_ma5:
+            alerts.append({
+                "level": 4 if prem_blocked else 5, "key_suffix": "00685L:V3_TRACK_A", "code": "00685L",
+                "headline": "🛑 00685L 多頭右側買點觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3多頭右側買點（5年勝率72.7%｜預算10萬）！",
+                "detail": f"0050站穩季線拉回({s50['min_bias20_5d']:+.1f}%)＋00685L站回MA5({s685['ma5_p']:.2f})｜設-10%硬停損/25日時間停損｜{prem_note}",
+            })
+        elif s50["min_rsi14_5d"] < c685.get("track_b_0050_rsi14", 32.0) and reclaim_ma5:
+            alerts.append({
+                "level": 4 if prem_blocked else 5, "key_suffix": "00685L:V3_TRACK_B", "code": "00685L",
+                "headline": "🛑 00685L 恐慌反轉觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3恐慌右側反轉買點（PF 2.27｜預算10萬）！",
+                "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜設-12%硬停損｜{prem_note}",
+            })
+
+        entry_cost = c685.get("entry_cost")
+        if entry_cost:
+            gain_pct = (s685["price"] / float(entry_cost) - 1.0) * 100.0
+            if gain_pct <= c685.get("hard_stop_loss_pct", -10.0):
+                alerts.append({
+                    "level": 5, "key_suffix": "00685L:HARD_STOP", "code": "00685L",
+                    "headline": f"🚨 00685L 觸發硬停損紅線 ({gain_pct:+.1f}% ≤ -10%)！立即離場",
+                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜嚴守紀律避免2倍槓桿套牢耗損",
+                })
+            elif gain_pct >= c685.get("tp2_gain_min_pct", 25.0) or (s50["bb_up_p"] and s50["price"] >= s50["bb_up_p"]):
+                alerts.append({
+                    "level": 5, "key_suffix": "00685L:TP2_CLEAR", "code": "00685L",
+                    "headline": f"💰 00685L 停利 2【全數清倉】({gain_pct:+.1f}%)",
+                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜達停利目標或 0050 觸布林上軌({s50['bb_up_p']:.2f})",
+                })
+            elif gain_pct >= c685.get("tp1_gain_pct", 15.0) or (s685["ma20_p"] and s685["price"] >= s685["ma20_p"]):
+                alerts.append({
+                    "level": 5, "key_suffix": "00685L:TP1_HALF", "code": "00685L",
+                    "headline": f"💰 00685L 停利 1【賣 50% 轉入 0050】({gain_pct:+.1f}%)",
+                    "detail": f"現價 {s685['price']:.2f}（MA20={s685['ma20_p']:.2f}）",
+                })
+
+    return alerts
+
+
+def evaluate_us_and_macro_strategies(cfg, snaps, twse_nav, oas_bps, oas_src, total_twd):
+    alerts = []
+    cs = cfg.get("custom_strategies", {})
+
+    if "VOO" in cs and "VOO" in snaps:
+        svoo, cvoo = snaps["VOO"], cs["VOO"]
+        dd_voo = svoo["dd_52w_pct"]
+        t1_dd = cvoo.get("tier1_drawdown_pct", -15.0)
+        t2_dd = cvoo.get("tier2_drawdown_pct", -20.0)
+        res_usd = cvoo.get("reserve_usd", 0)
+        t1_pct = cvoo.get("tier1_alloc_pct", 35)
+        t2_pct = cvoo.get("tier2_alloc_pct", 65)
+        if dd_voo <= t2_dd:
+            alerts.append({
+                "level": 5, "key_suffix": "VOO:DD20", "code": "VOO",
+                "headline": f"🔥 VOO 觸發第二階 {t2_dd:.0f}% 狙擊（{dd_voo:+.2f}%）打入剩餘 {t2_pct}%！",
+                "detail": f"現價 ${svoo['price']:.2f}（52週高 ${svoo['hi_52w']:.2f}）｜約 USD {res_usd*t2_pct/100:,.0f} 分批打入（1Y勝率100%）",
+            })
+        elif dd_voo <= t1_dd:
+            alerts.append({
+                "level": 5, "key_suffix": "VOO:DD15", "code": "VOO",
+                "headline": f"🔥 VOO 觸發第一階 {t1_dd:.0f}% 狙擊（{dd_voo:+.2f}%）先打入 {t1_pct}%！",
+                "detail": f"現價 ${svoo['price']:.2f}（52週高 ${svoo['hi_52w']:.2f}）｜約 USD {res_usd*t1_pct/100:,.0f}（10年實證1Y勝率100%）",
+            })
+        elif dd_voo <= cvoo.get("correction_drawdown_pct", -10.0):
+            alerts.append({
+                "level": 3, "key_suffix": "VOO:DD10", "code": "VOO",
+                "headline": f"📊 VOO 進入 -10% 技術修正區（{dd_voo:+.2f}%）",
+                "detail": f"現價 ${svoo['price']:.2f}｜續抱 SGOV 預備金，守候 -15% (${svoo['hi_52w']*0.85:.2f}) / -20% (${svoo['hi_52w']*0.80:.2f})",
+            })
+
+    if "GLDM" in cs and "GLDM" in snaps:
+        sgld, cgld = snaps["GLDM"], cs["GLDM"]
+        dd_gld = sgld["dd_60d_pct"]
+        ma200, ma20, rsi14 = sgld["ma200"], sgld["ma20_p"], sgld["rsi14"]
+        target_min_twd = total_twd * cgld.get("target_min_pct", 3.0) / 100.0
+        target_max_twd = total_twd * cgld.get("target_max_pct", 5.0) / 100.0
+
+        above_ma200 = (ma200 is not None and sgld["adj"] > ma200)
+        reclaim_trend = (
+            ma20 is not None
+            and sgld["price"] >= ma20
+            and rsi14 is not None
+            and rsi14 >= cgld.get("downtrend_rsi_reclaim", 40.0)
+            and sgld["min_rsi14_15d"] < cgld.get("downtrend_rsi_floor", 35.0)
+        )
+        if above_ma200 and dd_gld <= cgld.get("uptrend_dip_pct", -5.0):
+            alerts.append({
+                "level": 5, "key_suffix": "GLDM:V3_UPTREND_DIP", "code": "GLDM",
+                "headline": f"🔥 GLDM 多頭年線上急跌買點（{dd_gld:+.1f}%｜60D勝率75%）！",
+                "detail": f"現價 ${sgld['price']:.2f} > 年線 ${ma200:.2f}｜目標總資產 3%～5%（約 NT${target_min_twd/10000:.0f}～{target_max_twd/10000:.0f} 萬）分批買入",
+            })
+        elif not above_ma200 and reclaim_trend:
+            alerts.append({
+                "level": 4, "key_suffix": "GLDM:V3_BOTTOM_CONFIRM", "code": "GLDM",
+                "headline": f"🟢 GLDM 空頭止跌確認買點（站回MA20＋RSI反轉≥40｜120D勝率70%）",
+                "detail": f"現價 ${sgld['price']:.2f} ≥ MA20 ${ma20:.2f}，RSI14={rsi14:.1f}（曾落{sgld['min_rsi14_15d']:.1f}）｜可啟動第一批買入",
+            })
+        elif not above_ma200 and dd_gld <= -10.0 and ma200 and ma20:
+            alerts.append({
+                "level": 3, "key_suffix": "GLDM:FALLING_KNIFE_GUARD", "code": "GLDM",
+                "headline": f"🛡️ GLDM 紅隊防護：急跌 {dd_gld:+.1f}% 但破年線，暫禁盲接！",
+                "detail": f"現價 ${sgld['price']:.2f} < MA200(${ma200:.2f}) & MA20(${ma20:.2f})｜盲接-10%勝率僅33%，等站回MA20(${ma20:.2f})再進",
+            })
+
+    s937, s933 = snaps.get("00937B"), snaps.get("00933B")
+    dd_937 = s937["dd_120d_pct"] if s937 else 0.0
+    dd_933 = s933["dd_120d_pct"] if s933 else 0.0
+    worst_ig_dd = min(dd_937, dd_933)
+    p937_txt, _ = prem_str(twse_nav, "00937B", 0.30)
+    p933_txt, _ = prem_str(twse_nav, "00933B", 0.30)
+
+    lv = cfg["credit_spread"]["levels_bps"]
+    if oas_bps >= lv["red_min"]:
+        lamp = f"🔴 紅燈（{oas_bps:.0f} bps, {oas_src}）"
+        alerts.append({
+            "level": 5, "key_suffix": "IG_OAS:RED", "code": "債券燈號",
+            "headline": f"🔴 投資級債信用利差紅燈！{oas_bps:.0f} bps (>200, {oas_src})",
+            "detail": f"把握極端流動性錯殺！進場前必確認非降評潮｜00937B {p937_txt}、00933B {p933_txt}",
+        })
+    elif oas_bps >= lv["orange_min"] or worst_ig_dd <= cfg["credit_spread"]["bond_etf_drawdown_orange_pct"]:
+        lamp = f"🟠 橘燈（{oas_bps:.0f} bps, {oas_src}）"
+        alerts.append({
+            "level": 5, "key_suffix": "IG_OAS:ORANGE", "code": "債券燈號",
+            "headline": f"🟠 債券橘燈觸發！OAS {oas_bps:.0f} bps / 投等債波段回檔 {worst_ig_dd:+.1f}%",
+            "detail": f"評估第一批左側承接 00937B({dd_937:+.1f}%, {p937_txt}) / 00933B({dd_933:+.1f}%, {p933_txt})；必確認非降評潮",
+        })
+    elif oas_bps >= lv["yellow_min"]:
+        lamp = f"🟡 黃燈（{oas_bps:.0f} bps, {oas_src}）"
+        alerts.append({
+            "level": 4, "key_suffix": "IG_OAS:YELLOW", "code": "債券燈號",
+            "headline": f"🟡 投資級債信用利差黃燈（{oas_bps:.0f} bps, {oas_src}）",
+            "detail": "警戒流動性變化，維持抱穩領息、新資金停泊短債不追長債",
+        })
+    else:
+        lamp = f"🟢 綠燈（{oas_bps:.0f} bps, {oas_src}，抱穩領息、買短不買長）"
+
+    return alerts, lamp
+
+
+def evaluate_fund_signals(h, snap, tnx_z):
+    signals = []
+    g = h["group"]
+    adj, ma20, ma60 = snap["adj"], snap["ma20"], snap["ma60"]
+    rsi2, rsi14, z20, bb_lo = snap["rsi2"], snap["rsi14"], snap["z20"], snap["bb_lo"]
+
+    if g == "科技成長基金":
+        if tnx_z is not None and z20 is not None and tnx_z > 1.3 and z20 < -1.5:
+            signals.append((5, "STRONG_BUY", "🔥 利率共振超賣買點", f"美債10Y急升(Z={tnx_z:+.2f})＋標的超賣(Z={z20:+.2f})（5年勝率91.7%）"))
+        elif bb_lo is not None and rsi14 is not None and adj < bb_lo and rsi14 < 36:
+            signals.append((4, "BUY", "🟢 布林+RSI 雙確認買點", f"跌破布林下軌且 RSI14={rsi14:.1f}（OOS勝率80%）"))
+        elif z20 is not None and rsi14 is not None and z20 > 2.0 and rsi14 > 68:
+            signals.append((3, "OVERBOUGHT", "🟡 逢高過熱停利提醒", f"Z20={z20:+.2f} 且 RSI14={rsi14:.1f}>68"))
+    elif g == "平衡月配基金":
+        if bb_lo is not None and rsi14 is not None and adj < bb_lo and rsi14 < 36:
+            signals.append((5, "STRONG_BUY", "🔥 波段雙確認買點", f"跌破布林下軌且 RSI14={rsi14:.1f}（5年勝率75%）"))
+        elif ma60 is not None and rsi2 is not None and adj > ma60 and rsi2 < 15:
+            signals.append((4, "BUY", "🟢 多頭拉回短線買點", f"站穩季線下 RSI2={rsi2:.1f}<15（OOS勝率73.7%）"))
+        elif z20 is not None and rsi2 is not None and z20 > 2.0 and rsi2 > 95:
+            signals.append((3, "OVERBOUGHT", "🟡 短線過熱提醒", f"Z20={z20:+.2f} 且 RSI2={rsi2:.1f}>95"))
+    elif g == "新興市場債基金":
+        if rsi14 is not None and rsi14 < 32:
+            signals.append((4, "BUY", "🟢 RSI14 低檔買點", f"RSI14={rsi14:.1f}<32（5年勝率68.8%）"))
+        if ma20 and ma60 and snap["ma20_prev"] and snap["ma60_prev"]:
+            if snap["ma20_prev"] >= snap["ma60_prev"] and ma20 < ma60:
+                signals.append((4, "RISK_OFF", "🔴 均線死叉風控警示", "MA20 跌破 MA60，留意信用利差風險"))
+            elif snap["ma20_prev"] <= snap["ma60_prev"] and ma20 > ma60:
+                signals.append((4, "TREND_UP", "🟢 均線金叉轉強", "MA20 上穿 MA60（OOS勝率70%）"))
+    elif g == "非投等債基金":
+        if rsi14 is not None and rsi14 < 30:
+            signals.append((4, "BUY", "🟢 深度超賣加碼點", f"RSI14={rsi14:.1f}<30（5年勝率69%）"))
+        if ma20 and ma60 and snap["ma20_prev"] and snap["ma60_prev"]:
+            if snap["ma20_prev"] >= snap["ma60_prev"] and ma20 < ma60:
+                signals.append((4, "RISK_OFF", "🔴 均線死叉風控警示", "MA20 跌破 MA60，留意回撤風險"))
+        if z20 is not None and rsi2 is not None and z20 > 2.0 and rsi2 > 95:
+            signals.append((3, "OVERBOUGHT", "🟡 短線乖離過熱", f"Z20={z20:+.2f} 且 RSI2={rsi2:.1f}>95，暫緩追高"))
+    return signals
+
+
+def send_ntfy(ntfy_cfg, title, message, priority=3, tags=None):
+    server = os.environ.get("NTFY_SERVER") or ntfy_cfg.get("server", "https://ntfy.sh")
+    topic = os.environ.get("NTFY_TOPIC") or ntfy_cfg.get("topic", "")
+    token = os.environ.get("NTFY_TOKEN") or ntfy_cfg.get("token", "")
+    if not topic:
+        raise RuntimeError("NTFY_TOPIC secret is not configured")
+    payload = {
+        "topic": topic,
+        "title": title,
+        "message": message,
+        "priority": priority,
+        "tags": tags or ["chart_with_upwards_trend"],
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(server.rstrip("/"), data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return r.status
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Secret-Backed Portfolio Signal Monitor")
+    parser.add_argument("--mode", choices=["intraday", "us_intraday", "us_close", "daily", "test"], default="intraday")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    now_tw = datetime.now(TW_TZ)
+    today_str = now_tw.strftime("%Y-%m-%d")
+    today_ymd = now_tw.strftime("%Y%m%d")
+    time_str = now_tw.strftime("%Y-%m-%d %H:%M TST")
+    is_friday = (now_tw.weekday() == 4)
+    state = load_state()
+
+    # 1. Macro & FX
+    tnx_rows, _ = fetch_series(cfg["macro_symbols"]["US10Y"], "6mo")
+    tnx_snap = calc_snapshot(tnx_rows)
+    lqd_rows, _ = fetch_series(cfg["macro_symbols"]["IG_BOND_ETF"], "6mo")
+    ief_rows, _ = fetch_series(cfg["macro_symbols"]["UST_7_10Y_ETF"], "6mo")
+    oas_bps, oas_src = get_ig_oas(cfg, lqd_rows, ief_rows)
+
+    fx_rates = {"TWD": 1.0}
+    fx_alerts = []
+    for cur, sym in cfg["fx_symbols"].items():
+        if not sym:
+            continue
+        rows, _ = fetch_series(sym, "3mo")
+        snap = calc_snapshot(rows)
+        fx_rates[cur] = snap["price"]
+        if (snap["z20"] is not None and abs(snap["z20"]) >= 2.0) or abs(snap["day_chg_pct"]) >= 1.2:
+            direction = "急升" if snap["day_chg_pct"] >= 0 else "急貶"
+            fx_alerts.append((cur, snap["price"], snap["day_chg_pct"], snap["z20"] or 0.0, direction))
+
+    twse_nav = fetch_twse_etf_nav()
+
+    # Dynamic symbol maps from encrypted cfg (zero hardcoded symbols/prices)
+    ref_by_code = {h["code"]: h.get("reference_price") for h in cfg.get("holdings", [])}
+    snaps = {}
+    yf_cache = {}
+
+    def get_snap(code, sym, range_str="1y", ref=None):
+        if sym not in yf_cache:
+            rows, _ = fetch_series(sym, range_str, ref_price=ref)
+            nav_info = twse_nav.get(code)
+            if nav_info and nav_info.get("market_price") and nav_info.get("date") == today_ymd:
+                live_p = float(nav_info["market_price"])
+                if rows and rows[-1]["date"] == today_str:
+                    ratio = live_p / rows[-1]["close"] if rows[-1]["close"] else 1.0
+                    rows[-1]["close"] = live_p
+                    rows[-1]["adj"] *= ratio
+                    rows[-1]["high"] = max(rows[-1]["high"], live_p)
+                    rows[-1]["low"] = min(rows[-1]["low"], live_p)
+                elif rows and today_str > rows[-1]["date"]:
+                    ratio = live_p / rows[-1]["close"] if rows[-1]["close"] else 1.0
+                    rows.append({
+                        "date": today_str, "close": live_p, "adj": rows[-1]["adj"] * ratio,
+                        "high": live_p, "low": live_p, "vol": rows[-1]["vol"],
+                    })
+            yf_cache[sym] = calc_snapshot(rows)
+        snaps[code] = yf_cache[sym]
+        return snaps[code]
+
+    # Collect TW & US strategy tickers dynamically from cfg
+    tw_targets = {}
+    us_targets = {}
+    for code, spec in cfg.get("custom_strategies", {}).items():
+        sym = spec.get("yf_symbol", "")
+        if sym.endswith(".TW") or sym.endswith(".TWO"):
+            tw_targets[code] = (sym, ref_by_code.get(code))
+        elif sym:
+            us_targets[code] = (sym, ref_by_code.get(code))
+    for h in cfg.get("holdings", []):
+        if h.get("category") == "國內ETF":
+            tw_targets[h["code"]] = (h["yf_symbol"], h.get("reference_price"))
+
+    if args.mode in ("intraday", "daily", "test"):
+        for code, (sym, ref) in tw_targets.items():
+            get_snap(code, sym, "1y", ref)
+    if args.mode in ("us_intraday", "us_close", "daily", "test"):
+        for code, (sym, ref) in us_targets.items():
+            get_snap(code, sym, "1y", ref)
+        for bond_code in ("00937B", "00933B"):
+            if bond_code in tw_targets and bond_code not in snaps:
+                get_snap(bond_code, tw_targets[bond_code][0], "1y", tw_targets[bond_code][1])
+
+    holdings_twd = 0.0
+    fund_alerts = []
+    if args.mode in ("daily", "test"):
+        for h in cfg.get("holdings", []):
+            snap = get_snap(h["code"], h["yf_symbol"], "6mo", h.get("reference_price"))
+            holdings_twd += h["units"] * snap["price"] * fx_rates[h["currency"]]
+            if h["category"] in ("境外基金", "境內基金"):
+                for lvl, sc, hl, det in evaluate_fund_signals(h, snap, tnx_snap["z20"]):
+                    fund_alerts.append({
+                        "level": lvl, "key_suffix": f"{h['code']}:{sc}", "code": h["code"],
+                        "headline": f"{hl} | {h['code']}",
+                        "detail": f"淨值 {snap['price']:.4f} {h['currency']}｜{det}",
+                    })
+    else:
+        for h in cfg.get("holdings", []):
+            px = snaps[h["code"]]["price"] if h["code"] in snaps else h["reference_price"]
+            holdings_twd += h["units"] * px * fx_rates[h["currency"]]
+
+    reserve_usd = cfg.get("custom_strategies", {}).get("VOO", {}).get("reserve_usd", 0)
+    total_assets_twd = holdings_twd + reserve_usd * fx_rates["USD"]
+
+    all_alerts = []
+    if args.mode in ("intraday", "daily", "test"):
+        all_alerts.extend(evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_assets_twd, is_friday))
+
+    us_alerts, oas_lamp = evaluate_us_and_macro_strategies(cfg, snaps, twse_nav, oas_bps, oas_src, total_assets_twd)
+    if args.mode in ("us_intraday", "us_close", "daily", "test"):
+        all_alerts.extend(us_alerts)
+    else:
+        all_alerts.extend([a for a in us_alerts if a["code"] == "債券燈號"])
+
+    all_alerts.extend(fund_alerts)
+
+    # Deduplicate using hashed keys (zero sensitive strings in alert_state.json)
+    new_alerts = []
+    for a in all_alerts:
+        hkey = hash_key(f"{today_str}:{a['key_suffix']}")
+        a["hkey"] = hkey
+        if hkey not in state["hashes"]:
+            new_alerts.append(a)
+
+    if args.mode in ("intraday", "us_intraday", "us_close"):
+        new_fx = []
+        for x in fx_alerts:
+            hk = hash_key(f"{today_str}:FX:{x[0]}")
+            if hk not in state["hashes"]:
+                new_fx.append((hk, x))
+
+        suppressed = ("FRIDAY_TDCC", "FALLING_KNIFE_GUARD")
+        actionable = [a for a in new_alerts if not any(s in a["key_suffix"] for s in suppressed)]
+        if not actionable and not new_fx:
+            print(f"[{time_str}] mode={args.mode} | status=ok | triggers=0 | ntfy=skipped")
+            save_state(state)
+            return
+
+        buy_hits = [a for a in actionable if a["level"] >= 4 and any(k in a["key_suffix"] for k in ("TIER_", "FLOOR", "TGT_", "V3_TRACK", "DD15", "DD20", "V3_UPTREND", "V3_BOTTOM", "ORANGE", "RED"))]
+        max_prio = 5 if buy_hits else max([a["level"] for a in actionable] + [3])
+        tag_lbl = {"intraday": "台股盤中", "us_intraday": "美股盤中", "us_close": "美股收盤"}[args.mode]
+        if buy_hits:
+            codes_str = "/".join(dict.fromkeys(a["code"] for a in buy_hits))
+            title = f"🚨【購入條件符合】{codes_str} 立即推播 ({tag_lbl})"
+        else:
+            title = f"⚠️ {tag_lbl}策略／風控提醒 ({len(actionable)}訊號 / {len(new_fx)}匯率)"
+
+        lines = [f"⏰ {time_str}｜債券燈號：{oas_lamp}", ""]
+        for a in sorted(actionable, key=lambda x: -x["level"]):
+            lines.append(f"• {a['headline']}")
+            lines.append(f"  {a['detail']}")
+        if new_fx:
+            lines.append("\n【💱 匯率異常波動】")
+            for _, (cur, px, chg, z, d) in new_fx:
+                lines.append(f"• {cur}/TWD {d}: {px:.4f} ({chg:+.2f}%, Z={z:+.2f})")
+
+        msg = "\n".join(lines)
+        if not IS_CI:
+            print(title)
+            print(msg)
+        if not args.dry_run:
+            tags = ["rotating_light", "money_with_wings"] if buy_hits else ["warning", "chart_with_upwards_trend"]
+            status = send_ntfy(cfg.get("ntfy", {}), title, msg, priority=max_prio, tags=tags)
+            print(f"[{time_str}] mode={args.mode} | status=ok | buy_triggers={len(buy_hits)} | alerts={len(actionable)} | ntfy_http={status}")
+            for a in actionable:
+                state["hashes"][a["hkey"]] = today_str
+            for hk, _ in new_fx:
+                state["hashes"][hk] = today_str
+            cutoff = (now_tw - timedelta(days=7)).strftime("%Y-%m-%d")
+            state["hashes"] = {k: v for k, v in state["hashes"].items() if v >= cutoff}
+            save_state(state)
+
+    else:
+        is_test = (args.mode == "test")
+        title = "🚀 無限免費雲端排程上線｜加密 Secrets 測試成功" if is_test else "📊 每日全策略監控與部位日報"
+        s50, svoo = snaps["0050"], snaps["VOO"]
+        s713, s878, s406 = snaps["00713"], snaps["00878"], snaps["00406A"]
+        s685, sgld, ssgov, s864 = snaps["00685L"], snaps["GLDM"], snaps["SGOV"], snaps["00864B"]
+        t2_50 = cfg["custom_strategies"]["0050"]["tiers"][0]["price"]
+        p50_t, _ = prem_str(twse_nav, "0050", 0.3)
+        p713_t, _ = prem_str(twse_nav, "00713", 0.3)
+        p878_t, _ = prem_str(twse_nav, "00878", 0.3)
+        p406_t, _ = prem_str(twse_nav, "00406A")
+        p685_t, _ = prem_str(twse_nav, "00685L")
+        p937_t, _ = prem_str(twse_nav, "00937B", 0.3)
+        p933_t, _ = prem_str(twse_nav, "00933B", 0.3)
+        pct_406 = (holding_units(cfg, "00406A") * s406["price"]) / total_assets_twd * 100.0
+        t713 = " / ".join(str(x["price"]) for x in cfg["custom_strategies"]["00713"]["target_prices"])
+        t878 = " / ".join(str(x["price"]) for x in cfg["custom_strategies"]["00878"]["target_prices"])
+
+        lines = [
+            f"⏰ {time_str}",
+            f"💰 總資產估計：NT$ {total_assets_twd:,.0f}（{len(cfg['holdings'])}檔持股 {holdings_twd/10000:.1f}萬 + 美股預備金 USD {reserve_usd/10000:.0f}萬）",
+            f"🚦 債券信用利差：{oas_lamp}｜美債10Y {tnx_snap['price']:.2f}%",
+            "",
+            "【1. 核心成長引擎】",
+            f"• 0050 {s50['price']:.2f} ({p50_t})｜月乖離 {s50['bias20_pct']:+.2f}% 量比 {s50['vol_ratio']:.1f}x｜下階低接 {t2_50}（差 {(s50['price']/t2_50-1)*100:+.1f}%）",
+            f"• VOO ${svoo['price']:.2f}｜距52週高 {svoo['dd_52w_pct']:+.2f}%（-15%打35% ${svoo['hi_52w']*0.85:.1f} / -20%打65% ${svoo['hi_52w']*0.80:.1f}）",
+            "",
+            "【2. 高息與衛星領息】",
+            f"• 00713 {s713['price']:.2f} ({p713_t})｜目標 {t713}",
+            f"• 00878 {s878['price']:.2f} ({p878_t})｜目標 {t878}",
+            f"• 00406A {s406['price']:.2f} ({p406_t})｜佔總資產 {pct_406:.2f}%（上限3-5%）",
+            "",
+            "【3. 正2波段與防禦避險】",
+            f"• 00685L {s685['price']:.2f} ({p685_t})｜MA5 {s685['ma5_p']:.2f} / MA20 {s685['ma20_p']:.2f}（V3右側確認+硬停損）",
+            f"• 投等債：00937B {snaps['00937B']['price']:.2f} ({p937_t})｜00933B {snaps['00933B']['price']:.2f} ({p933_t})",
+            f"• 短債/黃金：SGOV ${ssgov['price']:.2f}｜00864B {s864['price']:.2f}｜GLDM ${sgld['price']:.2f}（MA20 ${sgld['ma20_p']:.2f} / MA200 ${sgld['ma200']:.2f}）",
+        ]
+
+        if all_alerts:
+            lines.append(f"\n【⚡ 目前觸發／提醒 ({len(all_alerts)} 筆)】")
+            for a in sorted(all_alerts, key=lambda x: -x["level"]):
+                lines.append(f"• {a['headline']}")
+                lines.append(f"  {a['detail']}")
+        else:
+            lines.append("\n【⚡ 今日訊號】全部標的均處於守候區間，暫無進出場觸發。")
+
+        if fx_alerts:
+            lines.append("\n【💱 外幣匯率異常】")
+            for cur, px, chg, z, d in fx_alerts:
+                lines.append(f"• {cur}/TWD {d} {px:.4f} ({chg:+.2f}%, Z={z:+.2f})")
+
+        msg = "\n".join(lines)
+        if not IS_CI:
+            print(title)
+            print(msg)
+        if not args.dry_run:
+            max_prio = max([a["level"] for a in all_alerts] + [3])
+            status = send_ntfy(
+                cfg.get("ntfy", {}),
+                title,
+                msg,
+                priority=min(max_prio, 4),
+                tags=["rocket", "lock"] if is_test else ["dart", "chart_with_upwards_trend"],
+            )
+            print(f"[{time_str}] mode={args.mode} | status=ok | alerts={len(all_alerts)} | ntfy_http={status}")
+        save_state(state)
+
+
+if __name__ == "__main__":
+    main()

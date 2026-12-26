@@ -1,0 +1,87 @@
+name: Market Signal Watcher (Unlimited Free Public Actions)
+
+on:
+  schedule:
+    # 1a) 台股盤中每 5 分鐘：台灣時間 週一～五 09:00-12:55 (UTC 01:00-04:55)
+    - cron: '*/5 1-4 * * 1-5'
+    # 1b) 台股尾盤每 5 分鐘：台灣時間 週一～五 13:00-13:30 (UTC 05:00-05:30)
+    - cron: '0,5,10,15,20,25,30 5 * * 1-5'
+    # 2) 美股盤中每 15 分鐘（公開庫免費無上限！）：台灣時間 週一～六 22:00-05:45 (UTC 週一～五 14:00-21:45)
+    - cron: '*/15 14-21 * * 1-5'
+    # 3) 美股收盤檢查：台灣時間 週二～六 06:00 (UTC 週一～五 22:00)
+    - cron: '0 22 * * 1-5'
+    # 4) 每日全策略日報：台灣時間 週一～五 20:00 (UTC 12:00)
+    - cron: '0 12 * * 1-5'
+    # 5) 每天晚上 23:00 對抗式策略審查：台灣時間 每天 23:00 (UTC 15:00)
+    - cron: '0 15 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (intraday / us_intraday / us_close / daily / review / test)'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - test
+          - intraday
+          - us_intraday
+          - us_close
+          - daily
+          - review
+
+concurrency:
+  group: market-signal-watcher
+  cancel-in-progress: false
+
+jobs:
+  watcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore hashed alert state cache
+        uses: actions/cache/restore@v4
+        with:
+          path: alert_state.json
+          key: alert-state-${{ github.run_id }}
+          restore-keys: |
+            alert-state-
+
+      - name: Execute strategy check (zero-leak CI logging)
+        env:
+          PORTFOLIO_CONFIG_B64: ${{ secrets.PORTFOLIO_CONFIG_B64 }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.mode }}"
+          elif [ "${{ github.event.schedule }}" = "0 15 * * *" ]; then
+            MODE="review"
+          elif [ "${{ github.event.schedule }}" = "0 12 * * 1-5" ]; then
+            MODE="daily"
+          elif [ "${{ github.event.schedule }}" = "0 22 * * 1-5" ]; then
+            MODE="us_close"
+          elif [ "${{ github.event.schedule }}" = "*/15 14-21 * * 1-5" ]; then
+            MODE="us_intraday"
+          else
+            MODE="intraday"
+          fi
+          if [ "$MODE" = "review" ]; then
+            python3 adversarial_review.py
+          else
+            python3 monitor_portfolio.py --mode "$MODE"
+          fi
+
+      - name: Save hashed alert state cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: alert_state.json
+          key: alert-state-${{ github.run_id }}
