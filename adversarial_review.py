@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Daily 23:00 TST Adversarial Strategy Review & Live Quantitative Proof Engine + Claude Red-Team Audit.
+Daily 23:00 TST Adversarial Strategy Review & Live Quantitative Proof Engine + Google AI Studio (Gemini) Red-Team Audit.
 - Loads all personal parameters exclusively from encrypted PORTFOLIO_CONFIG_B64 secret.
-- Calls Anthropic Claude Messages API (via ANTHROPIC_API_KEY secret) to perform an independent
-  Red-Team adversarial challenge on the live quantitative evidence and current buying rules.
+- Calls Google AI Studio Gemini API (via GEMINI_API_KEY secret in x-goog-api-key header)
+  to perform an independent Red-Team adversarial challenge on the live quantitative evidence.
 - Prints ZERO sensitive data to stdout under GitHub Actions (GITHUB_ACTIONS=true).
 """
 import argparse
@@ -40,14 +40,16 @@ def fwd_stats(adj, idxs, horizon=60, cooldown=20):
     }
 
 
-def query_claude_adversarial(quant_summary, strategy_digest):
-    """Call Anthropic Claude Messages API for independent Red-Team adversarial strategy review."""
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+def query_gemini_adversarial(quant_summary, strategy_digest):
+    """Call Google AI Studio Gemini API (free tier supported) via x-goog-api-key header."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None, "no_key"
 
-    preferred = os.environ.get("CLAUDE_MODEL", "").strip()
-    candidate_models = [m for m in [preferred, "claude-sonnet-4-6", "claude-sonnet-4-5-20250929", "claude-3-7-sonnet-latest"] if m]
+    preferred = os.environ.get("GEMINI_MODEL", "").strip()
+    candidate_models = [
+        m for m in [preferred, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"] if m
+    ]
 
     system_prompt = (
         "你是對沖基金首席風控官（紅隊對抗式審查專家）。"
@@ -65,35 +67,38 @@ def query_claude_adversarial(quant_summary, strategy_digest):
 
     last_status = "err"
     for model in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         payload = {
-            "model": model,
-            "max_tokens": 550,
-            "temperature": 0.3,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.3,
+                "maxOutputTokens": 600,
+            },
         }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
+            url,
             data=data,
             headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
             },
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=35) as r:
                 resp = json.loads(r.read().decode("utf-8"))
-                blocks = resp.get("content", [])
-                text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-                if text:
-                    return text, f"ok:{model}"
+                cands = resp.get("candidates", [])
+                if cands:
+                    parts = cands[0].get("content", {}).get("parts", [])
+                    text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                    if text:
+                        return text, f"ok:{model}"
         except urllib.error.HTTPError as e:
             last_status = f"http_{e.code}"
-            if e.code == 404:
-                continue  # Try next fallback model ID
+            if e.code in (404, 429):
+                continue  # Try next fallback model
             break
         except Exception:
             last_status = "net_err"
@@ -258,9 +263,9 @@ def run_adversarial_audit(cfg):
         f"債券ETF: IG OAS 四色燈號(綠<120/黃120-149/橘150-199或回檔10%/紅>=200)"
     )
 
-    claude_text, claude_status = query_claude_adversarial(quant_summary, strategy_digest)
+    ai_text, ai_status = query_gemini_adversarial(quant_summary, strategy_digest)
 
-    title_suffix = "＋Claude 紅隊裁決" if claude_text else "（量化版）"
+    title_suffix = "＋Gemini 紅隊裁決" if ai_text else "（量化版）"
     title = f"⚔️ 23:00 策略對抗式審查{title_suffix}｜{len(red_flags)}項提醒"
 
     lines = [
@@ -270,28 +275,28 @@ def run_adversarial_audit(cfg):
     ]
     lines.extend(quant_lines[1:])
 
-    if claude_text:
-        lines.append("\n【🤖 Claude 紅隊對抗式審查】")
-        lines.append(claude_text)
-    elif claude_status == "no_key":
-        lines.append("\n【🤖 Claude 審查】尚未設定 ANTHROPIC_API_KEY Secret（目前僅執行量化審查）")
+    if ai_text:
+        lines.append("\n【🤖 Google AI Studio (Gemini) 紅隊審查】")
+        lines.append(ai_text)
+    elif ai_status == "no_key":
+        lines.append("\n【🤖 Gemini AI 審查】尚未設定 GEMINI_API_KEY Secret（目前僅執行量化審查）")
     else:
-        lines.append(f"\n【🤖 Claude 審查】本次 API 呼叫失敗 ({claude_status})，已自動降級為量化實證審查")
+        lines.append(f"\n【🤖 Gemini AI 審查】本次 API 呼叫失敗 ({ai_status})，已自動降級為量化實證審查")
 
     lines.append("\n【🚩 今晚紅隊風控重點】")
     for rf in red_flags:
         lines.append(f"• {rf}")
 
-    return title, "\n".join(lines), (4 if len(red_flags) >= 2 else 3), len(red_flags), time_str, claude_status
+    return title, "\n".join(lines), (4 if len(red_flags) >= 2 else 3), len(red_flags), time_str, ai_status
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Daily 23:00 TST Adversarial Strategy Review + Claude")
+    parser = argparse.ArgumentParser(description="Daily 23:00 TST Adversarial Strategy Review + Gemini")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     cfg = mp.load_config()
-    title, msg, prio, flag_cnt, time_str, claude_status = run_adversarial_audit(cfg)
+    title, msg, prio, flag_cnt, time_str, ai_status = run_adversarial_audit(cfg)
     if not IS_CI:
         print(title)
         print(msg)
@@ -301,9 +306,9 @@ def main():
             title,
             msg,
             priority=prio,
-            tags=["crossed_swords", "robot" if claude_status.startswith("ok:") else "shield"],
+            tags=["crossed_swords", "sparkles" if ai_status.startswith("ok:") else "shield"],
         )
-        print(f"[{time_str}] mode=review | status=ok | claude={claude_status} | flags={flag_cnt} | ntfy_http={status}")
+        print(f"[{time_str}] mode=review | status=ok | gemini={ai_status} | flags={flag_cnt} | ntfy_http={status}")
 
 
 if __name__ == "__main__":
