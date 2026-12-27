@@ -1,0 +1,4 @@
+# Market data fallback (Yahoo Finance via curl_cffi TLS impersonation)
+yfinance>=0.2.54
+# Multi-channel push notifications & failover (Telegram, Discord, Email, Slack, ntfy, etc.)
+apprise>=1.9.0
