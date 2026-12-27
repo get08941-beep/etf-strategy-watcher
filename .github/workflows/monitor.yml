@@ -47,10 +47,11 @@ jobs:
           python-version: '3.12'
 
       - name: Setup uv (fast cached dependency installer)
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: '3.12'
           activate-environment: true
+          no-project: true
           enable-cache: true
           cache-dependency-glob: 'requirements.txt'
 
@@ -84,7 +85,7 @@ jobs:
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
 
       - name: Execute strategy check (zero-leak CI logging, auto-retry)
-        uses: nick-fields/retry@v4
+        uses: nick-fields/retry@v4.0.0
         with:
           timeout_minutes: 2
           max_attempts: 2
