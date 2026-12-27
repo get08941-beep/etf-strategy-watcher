@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-Generic Quantitative ETF & Mutual Fund Signal Monitor with NTFY Push Notifications.
-All personal holdings, target levels, and NTFY topic are loaded exclusively from
-encrypted environment secrets (PORTFOLIO_CONFIG_B64, NTFY_TOPIC, NTFY_TOKEN).
+Generic Quantitative ETF & Mutual Fund Signal Monitor with NTFY + Apprise Push Notifications.
+All personal holdings, target levels, and notification endpoints are loaded exclusively from
+encrypted environment secrets (PORTFOLIO_CONFIG_B64, NTFY_TOPIC, NTFY_TOKEN, APPRISE_URLS).
 When running under GitHub Actions (GITHUB_ACTIONS=true), zero sensitive data is
 printed to stdout and deduplication keys are SHA-256 hashed.
 """
 import argparse
 import base64
+import contextlib
 import hashlib
+import io
 import json
+import logging
 import math
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -111,7 +115,12 @@ def fetch_fred_ig_oas():
     return None, None
 
 
-def fetch_series(symbol, range_str="1y", ref_price=None):
+def _range_to_days(range_str):
+    mapping = {"1mo": 35, "3mo": 105, "6mo": 200, "1y": 380, "2y": 760, "5y": 1900}
+    return mapping.get(str(range_str), 380)
+
+
+def _fetch_series_yahoo_direct(symbol, range_str="1y", ref_price=None):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?range={range_str}&interval=1d"
     data = json.loads(http_get_text(url, timeout=15, retries=2))
     res = data["chart"]["result"][0]
@@ -181,6 +190,189 @@ def fetch_series(symbol, range_str="1y", ref_price=None):
                     "vol": float(meta.get("regularMarketVolume") or 0),
                 })
     return out, meta
+
+
+def _fetch_series_yfinance(symbol, range_str="1y", ref_price=None):
+    """Fallback fetcher using yfinance (curl_cffi TLS impersonation) with silenced CI output."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        return None, None
+
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+    sink = io.StringIO()
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        ticker = yf.Ticker(symbol)
+        df = ticker.history(period=range_str, interval="1d", auto_adjust=False)
+        try:
+            currency = ticker.fast_info.get("currency")
+        except Exception:
+            currency = None
+
+    if df is None or df.empty:
+        return None, None
+
+    is_zac = (currency == "ZAc")
+    rows = []
+    for idx, rec in df.iterrows():
+        c = float(rec.get("Close", float("nan")))
+        if math.isnan(c) or c <= 0:
+            continue
+        a = float(rec.get("Adj Close", c)) if "Adj Close" in rec else c
+        h = float(rec.get("High", c))
+        l = float(rec.get("Low", c))
+        v = float(rec.get("Volume", 0.0))
+        if math.isnan(a) or a <= 0:
+            a = c
+        if math.isnan(h) or h <= 0:
+            h = c
+        if math.isnan(l) or l <= 0:
+            l = c
+        if math.isnan(v) or v < 0:
+            v = 0.0
+        if (is_zac or (ref_price is not None and c > ref_price * 20.0)) and ref_price is not None:
+            if c > ref_price * 10.0:
+                c /= 100.0
+            if a > ref_price * 10.0:
+                a /= 100.0
+            if h > ref_price * 10.0:
+                h /= 100.0
+            if l > ref_price * 10.0:
+                l /= 100.0
+        dt = idx.strftime("%Y-%m-%d")
+        rows.append({"date": dt, "close": c, "adj": a, "high": h, "low": l, "vol": v})
+
+    if not rows:
+        return None, None
+    dedup = {r["date"]: r for r in rows}
+    out = [dedup[k] for k in sorted(dedup.keys())]
+    meta = {"source": "yfinance", "currency": currency or "", "regularMarketPrice": out[-1]["close"]}
+    return out, meta
+
+
+def _fetch_series_finmind(symbol, range_str="1y"):
+    """Third-tier fallback for Taiwan tickers (*.TW / *.TWO) via FinMind free open API."""
+    if not (symbol.endswith(".TW") or symbol.endswith(".TWO")):
+        return None, None
+    stock_id = symbol.rsplit(".", 1)[0]
+    since = (datetime.now(TW_TZ) - timedelta(days=_range_to_days(range_str))).strftime("%Y-%m-%d")
+    params = {
+        "dataset": "TaiwanStockPrice",
+        "data_id": stock_id,
+        "start_date": since,
+    }
+    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    if token:
+        params["token"] = token
+    url = "https://api.finmindtrade.com/api/v4/data?" + urllib.parse.urlencode(params)
+    data = json.loads(http_get_text(url, timeout=12, retries=1))
+    if data.get("status") != 200 or not data.get("data"):
+        return None, None
+    rows = []
+    for rec in data["data"]:
+        c = float(rec.get("close") or 0)
+        if c <= 0:
+            continue
+        h = float(rec.get("max") or c)
+        l = float(rec.get("min") or c)
+        v = float(rec.get("Trading_Volume") or 0)
+        rows.append({
+            "date": str(rec["date"]),
+            "close": c,
+            "adj": c,
+            "high": h if h > 0 else c,
+            "low": l if l > 0 else c,
+            "vol": v,
+        })
+    if not rows:
+        return None, None
+    dedup = {r["date"]: r for r in rows}
+    out = [dedup[k] for k in sorted(dedup.keys())]
+    return out, {"source": "finmind", "currency": "TWD", "regularMarketPrice": out[-1]["close"]}
+
+
+def fetch_series(symbol, range_str="1y", ref_price=None):
+    """Fetch daily OHLCV series with automatic fallback: Yahoo urllib -> yfinance -> FinMind (TW)."""
+    last_err = None
+    try:
+        out, meta = _fetch_series_yahoo_direct(symbol, range_str, ref_price=ref_price)
+        if out:
+            return out, meta
+    except Exception as e:
+        last_err = e
+
+    try:
+        out, meta = _fetch_series_yfinance(symbol, range_str, ref_price=ref_price)
+        if out:
+            return out, meta
+    except Exception as e:
+        last_err = e
+
+    try:
+        out, meta = _fetch_series_finmind(symbol, range_str)
+        if out:
+            return out, meta
+    except Exception as e:
+        last_err = e
+
+    raise last_err or RuntimeError("Failed to fetch price series")
+
+
+def fetch_finmind_institutional_flow(code, lookback_days=14):
+    """Fetch free FinMind 3-institutional-investor net buy/sell (in lots = shares/1000) for a TW ticker."""
+    try:
+        since = (datetime.now(TW_TZ) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+        params = {
+            "dataset": "TaiwanStockInstitutionalInvestorsBuySell",
+            "data_id": str(code).strip(),
+            "start_date": since,
+        }
+        token = os.environ.get("FINMIND_TOKEN", "").strip()
+        if token:
+            params["token"] = token
+        url = "https://api.finmindtrade.com/api/v4/data?" + urllib.parse.urlencode(params)
+        data = json.loads(http_get_text(url, timeout=10, retries=1))
+        rows = data.get("data") or []
+        if data.get("status") != 200 or not rows:
+            return None
+
+        by_date = {}
+        for rec in rows:
+            dt = str(rec.get("date", ""))
+            if not dt:
+                continue
+            net_lots = (float(rec.get("buy") or 0) - float(rec.get("sell") or 0)) / 1000.0
+            slot = by_date.setdefault(dt, {"foreign": 0.0, "trust": 0.0, "dealer": 0.0})
+            name = str(rec.get("name", ""))
+            if name in ("Foreign_Investor", "Foreign_Dealer_Self"):
+                slot["foreign"] += net_lots
+            elif name == "Investment_Trust":
+                slot["trust"] += net_lots
+            elif name in ("Dealer_self", "Dealer_Hedging"):
+                slot["dealer"] += net_lots
+
+        dates = sorted(by_date.keys())
+        if not dates:
+            return None
+        latest_dt = dates[-1]
+        latest = by_date[latest_dt]
+        total_1d = latest["foreign"] + latest["trust"] + latest["dealer"]
+        recent_dates = dates[-5:]
+        total_5d = sum(
+            by_date[d]["foreign"] + by_date[d]["trust"] + by_date[d]["dealer"]
+            for d in recent_dates
+        )
+        return {
+            "date": latest_dt,
+            "foreign": latest["foreign"],
+            "trust": latest["trust"],
+            "dealer": latest["dealer"],
+            "total_1d": total_1d,
+            "total_5d": total_5d,
+            "days": len(recent_dates),
+        }
+    except Exception:
+        return None
 
 
 def sma(vals, n):
@@ -634,26 +826,80 @@ def evaluate_fund_signals(h, snap, tnx_z):
     return signals
 
 
+def _parse_apprise_urls(raw):
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(u).strip() for u in raw if str(u).strip()]
+    return [u.strip() for u in re.split(r"[\n,;]+", str(raw)) if u.strip()]
+
+
+def send_apprise(ntfy_cfg, title, message, priority=3):
+    """Send notification to optional Apprise channels (APPRISE_URLS secret or cfg) without leaking URLs."""
+    raw = os.environ.get("APPRISE_URLS") or ntfy_cfg.get("apprise_urls") or ""
+    urls = _parse_apprise_urls(raw)
+    if not urls:
+        return 0, False
+    try:
+        import apprise
+    except ImportError:
+        return len(urls), False
+
+    notify_type = (
+        apprise.NotifyType.FAILURE if priority >= 5
+        else apprise.NotifyType.WARNING if priority == 4
+        else apprise.NotifyType.INFO
+    )
+    sink = io.StringIO()
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        apobj = apprise.Apprise()
+        added = 0
+        for u in urls:
+            if apobj.add(u):
+                added += 1
+        if added == 0:
+            return len(urls), False
+        ok = bool(apobj.notify(title=title, body=message, notify_type=notify_type))
+    return added, ok
+
+
 def send_ntfy(ntfy_cfg, title, message, priority=3, tags=None):
     server = os.environ.get("NTFY_SERVER") or ntfy_cfg.get("server", "https://ntfy.sh")
     topic = os.environ.get("NTFY_TOPIC") or ntfy_cfg.get("topic", "")
     token = os.environ.get("NTFY_TOKEN") or ntfy_cfg.get("token", "")
-    if not topic:
-        raise RuntimeError("NTFY_TOPIC secret is not configured")
-    payload = {
-        "topic": topic,
-        "title": title,
-        "message": message,
-        "priority": priority,
-        "tags": tags or ["chart_with_upwards_trend"],
-    }
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(server.rstrip("/"), data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return r.status
+
+    ntfy_status = None
+    ntfy_err = None
+    if topic:
+        payload = {
+            "topic": topic,
+            "title": title,
+            "message": message,
+            "priority": priority,
+            "tags": tags or ["chart_with_upwards_trend"],
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            req = urllib.request.Request(server.rstrip("/"), data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                ntfy_status = r.status
+        except Exception as e:
+            ntfy_err = e
+
+    ap_count, ap_ok = send_apprise(ntfy_cfg, title, message, priority=priority)
+
+    if ntfy_status is not None:
+        return f"{ntfy_status}+apprise" if ap_ok else ntfy_status
+    if ap_ok:
+        return "apprise_fallback"
+    if ntfy_err is not None:
+        raise ntfy_err
+    if ap_count > 0:
+        raise RuntimeError("Apprise notification delivery failed")
+    raise RuntimeError("Neither NTFY_TOPIC nor APPRISE_URLS secret is configured")
 
 
 def main():
@@ -880,6 +1126,23 @@ def main():
             lines.append("\n【💱 外幣匯率異常】")
             for cur, px, chg, z, d in fx_alerts:
                 lines.append(f"• {cur}/TWD {d} {px:.4f} ({chg:+.2f}%, Z={z:+.2f})")
+
+        tw_chip_codes = [
+            code for code, spec in cfg.get("custom_strategies", {}).items()
+            if str(spec.get("yf_symbol", "")).endswith((".TW", ".TWO"))
+        ][:6]
+        chip_lines = []
+        for code in tw_chip_codes:
+            flow = fetch_finmind_institutional_flow(code)
+            if flow:
+                chip_lines.append(
+                    f"• {code} ({flow['date'][5:]})：合計 {flow['total_1d']:+,.0f}張"
+                    f"（外 {flow['foreign']:+,.0f} / 投 {flow['trust']:+,.0f} / 自 {flow['dealer']:+,.0f}）"
+                    f"｜近{flow['days']}日 {flow['total_5d']:+,.0f}張"
+                )
+        if chip_lines:
+            lines.append("\n【🏦 台股三大法人籌碼 (FinMind)】")
+            lines.extend(chip_lines)
 
         msg = "\n".join(lines)
         if not IS_CI:
