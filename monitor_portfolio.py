@@ -492,6 +492,129 @@ def fetch_daa_canary():
         return None
 
 
+def fetch_vix_term_structure():
+    """Fetch ^VIX / ^VIX3M volatility term structure (panic inversion brake & right-side reversal)."""
+    try:
+        vix_rows, _ = fetch_series("^VIX", "3mo")
+        vix3m_rows, _ = fetch_series("^VIX3M", "3mo")
+        v3_map = {r["date"]: r["close"] for r in vix3m_rows if r.get("close") and r["close"] > 0}
+        ratios = []
+        last_vix, last_v3 = None, None
+        for r in vix_rows:
+            dt = r["date"]
+            v = r.get("close")
+            v3 = v3_map.get(dt)
+            if v and v > 0 and v3 and v3 > 0:
+                ratios.append(v / v3)
+                last_vix, last_v3 = v, v3
+        if len(ratios) < 5:
+            return None
+        ratio = ratios[-1]
+        prev_ratio = ratios[-2]
+        ratio_3d = sum(ratios[-3:]) / 3.0
+        max_20d = max(ratios[-20:])
+        panic_brake = (ratio >= 1.05 or ratio_3d >= 1.05)
+        panic_reversal = (max_20d >= 1.05 and ratio < 0.98 and prev_ratio >= 0.98)
+        if panic_brake:
+            lamp = f"🔴 恐慌倒掛煞車 ({ratio:.3f} ≥ 1.05，禁接飛刀)"
+        elif panic_reversal:
+            lamp = f"🔥 右側恐慌釋放確認 ({ratio:.3f} < 0.98，15年VOO 6M/1Y勝率100%)"
+        elif ratio >= 0.95:
+            lamp = f"🟡 警戒趨平 ({ratio:.3f})"
+        else:
+            lamp = f"🟢 平靜正價差 ({ratio:.3f})"
+        return {
+            "vix": last_vix,
+            "vix3m": last_v3,
+            "ratio": ratio,
+            "prev_ratio": prev_ratio,
+            "ratio_3d": ratio_3d,
+            "max_20d": max_20d,
+            "panic_brake": panic_brake,
+            "panic_reversal": panic_reversal,
+            "lamp": lamp,
+        }
+    except Exception:
+        return None
+
+
+def _fetch_5y_daily_closes(symbol, clean_range=None):
+    """Fetch guaranteed daily closes over trailing 5 years using explicit period1/period2 timestamps."""
+    now_utc = datetime.now(timezone.utc)
+    p2 = int(now_utc.timestamp()) + 86400
+    p1 = int((now_utc - timedelta(days=5 * 365 + 15)).timestamp())
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+        f"?period1={p1}&period2={p2}&interval=1d"
+    )
+    vals = []
+    try:
+        data = json.loads(http_get_text(url, timeout=15, retries=1))
+        res = data["chart"]["result"][0]
+        closes = res["indicators"]["quote"][0].get("close", [])
+        vals = [float(c) for c in closes if c is not None and c > 0]
+    except Exception:
+        rows, _ = _fetch_series_yfinance(symbol, "5y")
+        if rows:
+            vals = [float(r["close"]) for r in rows if r.get("close") and r["close"] > 0]
+    if clean_range and vals:
+        lo_b, hi_b = clean_range
+        vals = [v for v in vals if lo_b <= v <= hi_b]
+    return vals
+
+
+def fetch_fx_and_yield_percentiles(cfg):
+    """Compute 5-year rolling historical percentile ranks for configured FX pairs and US 10Y yield."""
+    items = []
+    buy_fx = {"USD", "JPY"}
+    for cur, sym in cfg.get("fx_symbols", {}).items():
+        if not sym:
+            continue
+        clean = (26.0, 36.0) if sym == "TWD=X" else None
+        vals = _fetch_5y_daily_closes(sym, clean_range=clean)
+        if len(vals) < 200:
+            continue
+        now_v = vals[-1]
+        pct = (sum(1 for v in vals if v <= now_v) / len(vals)) * 100.0
+        lo5, hi5 = min(vals), max(vals)
+        is_buy_fx = cur in buy_fx
+        if is_buy_fx:
+            tag = "🟢5年低檔換匯區" if pct <= 15.0 else ("🔴5年高檔緩換" if pct >= 85.0 else "⚪中位區間")
+        else:
+            tag = "💰5年高檔！可評估分批減碼" if pct >= 75.0 else ("⚪5年地板(暫不硬砍)" if pct <= 15.0 else "⚪中位區間")
+        items.append({
+            "kind": "fx",
+            "code": cur,
+            "label": f"{cur}/TWD",
+            "price": now_v,
+            "low_5y": lo5,
+            "high_5y": hi5,
+            "pct_5y": pct,
+            "is_buy_fx": is_buy_fx,
+            "tag": tag,
+        })
+
+    us10y_sym = cfg.get("macro_symbols", {}).get("US10Y")
+    if us10y_sym:
+        vals = _fetch_5y_daily_closes(us10y_sym)
+        if len(vals) >= 200:
+            now_v = vals[-1]
+            pct = (sum(1 for v in vals if v <= now_v) / len(vals)) * 100.0
+            tag = "🟢5年高息鎖利甜蜜區" if pct >= 85.0 else ("⚪偏低利率區" if pct <= 20.0 else "⚪中位區間")
+            items.append({
+                "kind": "yield",
+                "code": "US10Y",
+                "label": "美債10Y(%)",
+                "price": now_v,
+                "low_5y": min(vals),
+                "high_5y": max(vals),
+                "pct_5y": pct,
+                "is_buy_fx": False,
+                "tag": tag,
+            })
+    return items
+
+
 def calc_snapshot(rows):
     close = [r["close"] for r in rows]
     adj = [r["adj"] for r in rows]
@@ -788,6 +911,28 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                     "headline": f"🔴 00685L 20日斜率×R² 趨勢轉空 ({gain_pct:+.1f}%)，留意減碼／停損",
                     "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜{trend_note}，避免槓桿趨勢下殺擴大回撤",
                 })
+
+    # 5. Zero-latency TWSE ETF deep-discount bargain scanner (reuses all_etf.txt)
+    tw_etf_codes = []
+    for code, spec in cs.items():
+        if str(spec.get("yf_symbol", "")).endswith((".TW", ".TWO")) and code not in tw_etf_codes:
+            tw_etf_codes.append(code)
+    for h in cfg.get("holdings", []):
+        if h.get("category") == "國內ETF" and h["code"] not in tw_etf_codes:
+            tw_etf_codes.append(h["code"])
+    deep_disc_th = float(cfg.get("twse_deep_discount_pct", -0.50))
+    for code in tw_etf_codes:
+        info = twse_nav.get(code)
+        if not info:
+            continue
+        prem = info.get("premium_pct")
+        mkt, nav = info.get("market_price"), info.get("est_nav")
+        if prem is not None and prem <= deep_disc_th and mkt and nav:
+            alerts.append({
+                "level": 4, "key_suffix": f"{code}:DEEP_DISCOUNT", "code": code,
+                "headline": f"💎 {code} 盤中異常深度折價 ({prem:+.2f}% ≤ {deep_disc_th:.2f}%) 撿便宜機會！",
+                "detail": f"市價 {mkt:.2f} vs 證交所估計淨值 {nav:.2f}｜造市商流動性短暫抽離折扣，適合原訂買盤分批切入",
+            })
 
     return alerts
 
@@ -1133,6 +1278,38 @@ def main():
             "detail": f"VWO {daa_canary['vwo_pct']:+.2f}% / AGG {daa_canary['agg_pct']:+.2f}%（15年回測 Calmar 0.50）｜暫緩抄底與正2加碼，新資金停泊 SGOV/短債",
         })
 
+    vix_term = fetch_vix_term_structure() if args.mode in ("us_intraday", "us_close", "daily", "test") else None
+    if vix_term:
+        if vix_term["panic_brake"]:
+            all_alerts.append({
+                "level": 4, "key_suffix": "VIX_TERM:PANIC_BRAKE", "code": "VIX期限結構",
+                "headline": f"🔴 VIX/VIX3M 恐慌倒掛煞車 ({vix_term['ratio']:.3f} ≥ 1.05)！禁接飛刀",
+                "detail": f"VIX {vix_term['vix']:.2f} / VIX3M {vix_term['vix3m']:.2f}（3日均 {vix_term['ratio_3d']:.3f}）｜配合 DAA 壓回撤（15年 Calmar 0.63），待回落 < 0.98 再分批進場",
+            })
+        elif vix_term["panic_reversal"]:
+            all_alerts.append({
+                "level": 5, "key_suffix": "VIX_TERM:PANIC_REVERSAL", "code": "VIX期限結構",
+                "headline": f"🔥 VIX/VIX3M 恐慌釋放右側確認 ({vix_term['ratio']:.3f} < 0.98)！",
+                "detail": f"近20日曾倒掛達 {vix_term['max_20d']:.3f} 今確認回落｜15年20次實測：VOO 6M/1Y勝率100%(均+13%/+21%)、0050 1Y均+36%",
+            })
+
+    pct5y_items = fetch_fx_and_yield_percentiles(cfg) if args.mode in ("daily", "test") else []
+    for item in pct5y_items:
+        if item["kind"] != "fx":
+            continue
+        if item["is_buy_fx"] and item["pct_5y"] <= 15.0:
+            all_alerts.append({
+                "level": 4, "key_suffix": f"FX_PCT5Y:{item['code']}:BUY_ZONE", "code": item["label"],
+                "headline": f"🟢 {item['label']} 落入5年低檔換匯區 ({item['price']:.4f}｜分位 {item['pct_5y']:.1f}%)",
+                "detail": f"5年區間 [{item['low_5y']:.4f}, {item['high_5y']:.4f}]｜適合分批換匯備戰海外 ETF",
+            })
+        elif (not item["is_buy_fx"]) and item["pct_5y"] >= 75.0:
+            all_alerts.append({
+                "level": 4, "key_suffix": f"FX_PCT5Y:{item['code']}:EXIT_WINDOW", "code": item["label"],
+                "headline": f"💰 {item['label']} 反彈至5年高檔 ({item['price']:.4f}｜分位 {item['pct_5y']:.1f}%)",
+                "detail": f"5年區間 [{item['low_5y']:.4f}, {item['high_5y']:.4f}]｜歷史 >75% 後6M均值回歸偏貶，可評估分批減碼出逃",
+            })
+
     # Deduplicate using hashed keys (zero sensitive strings in alert_state.json)
     new_alerts = []
     for a in all_alerts:
@@ -1155,7 +1332,7 @@ def main():
             save_state(state)
             return
 
-        buy_hits = [a for a in actionable if a["level"] >= 4 and any(k in a["key_suffix"] for k in ("TIER_", "FLOOR", "TGT_", "V3_TRACK", "DD15", "DD20", "V3_UPTREND", "V3_BOTTOM", "ORANGE", "RED"))]
+        buy_hits = [a for a in actionable if a["level"] >= 4 and any(k in a["key_suffix"] for k in ("TIER_", "FLOOR", "TGT_", "V3_TRACK", "DD15", "DD20", "V3_UPTREND", "V3_BOTTOM", "PANIC_REVERSAL", "ORANGE", "RED"))]
         max_prio = 5 if buy_hits else max([a["level"] for a in actionable] + [3])
         tag_lbl = {"intraday": "台股盤中", "us_intraday": "美股盤中", "us_close": "美股收盤"}[args.mode]
         if buy_hits:
@@ -1221,6 +1398,10 @@ def main():
             lines.append(
                 f"🐤 DAA 金絲雀：{daa_canary['lamp']}（VWO {daa_canary['vwo_pct']:+.2f}% / AGG {daa_canary['agg_pct']:+.2f}%）"
             )
+        if vix_term:
+            lines.append(
+                f"📉 波動期限結構：{vix_term['lamp']}（VIX {vix_term['vix']:.1f} / VIX3M {vix_term['vix3m']:.1f}）"
+            )
         lines.extend([
             "",
             "【1. 核心成長引擎】",
@@ -1250,6 +1431,14 @@ def main():
             lines.append("\n【💱 外幣匯率異常】")
             for cur, px, chg, z, d in fx_alerts:
                 lines.append(f"• {cur}/TWD {d} {px:.4f} ({chg:+.2f}%, Z={z:+.2f})")
+
+        if pct5y_items:
+            lines.append("\n【🌍 5年匯率＆美債殖利率分位數】")
+            for it in pct5y_items:
+                fmt = f"{it['price']:.2f}%" if it["kind"] == "yield" else f"{it['price']:.4f}"
+                lines.append(
+                    f"• {it['label']}: {fmt}｜5年分位 {it['pct_5y']:.1f}% ({it['tag']})"
+                )
 
         trend_codes = [c for c in cfg.get("custom_strategies", {}).keys() if c in snaps][:8]
         trend_lines = []
