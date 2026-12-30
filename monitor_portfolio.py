@@ -418,6 +418,80 @@ def bollinger(vals, n=20, num_std=2.0):
     return mid, upper, lower, zscore
 
 
+def calc_slope_r2(vals, window=20):
+    """Weighted log-price regression slope (annualized %) * R^2 over the trailing window."""
+    if not vals or len(vals) < window:
+        return None, None
+    seg = vals[-window:]
+    if any(v is None or v <= 0 for v in seg):
+        return None, None
+    logp = [math.log(v) for v in seg]
+    w_raw = [1.0 + (k / (window - 1.0)) for k in range(window)]
+    w_sum = sum(w_raw)
+    w = [x / w_sum for x in w_raw]
+    xm = sum(w[k] * k for k in range(window))
+    x_var = sum(w[k] * ((k - xm) ** 2) for k in range(window))
+    if x_var <= 1e-12:
+        return None, None
+    ym = sum(w[k] * logp[k] for k in range(window))
+    cov = sum(w[k] * (k - xm) * (logp[k] - ym) for k in range(window))
+    slope = cov / x_var
+    ss_res = sum(w[k] * ((logp[k] - (ym + slope * (k - xm))) ** 2) for k in range(window))
+    ss_tot = sum(w[k] * ((logp[k] - ym) ** 2) for k in range(window))
+    r2 = max(0.0, min(1.0, 1.0 - (ss_res / ss_tot))) if ss_tot > 1e-12 else 0.0
+    ann_slope = math.exp(max(-5.0, min(5.0, slope * 252.0))) - 1.0
+    return ann_slope * r2 * 100.0, r2
+
+
+def format_trend_tag(score_pct, r2, r2_min=0.25):
+    if score_pct is None or r2 is None:
+        return "⚪資料不足"
+    if score_pct > 0 and r2 >= r2_min:
+        return "✅順勢多頭"
+    if score_pct < 0 and r2 >= r2_min:
+        return "🔴趨勢偏空"
+    return "⚪盤整低R²"
+
+
+def _keller_13612w_pct(rows):
+    """Keller normalized 1/3/6/12m weighted momentum: (12*r1 + 4*r3 + 2*r6 + r12) / 19 * 100."""
+    adj = [r["adj"] for r in rows if r.get("adj") and r["adj"] > 0]
+    if len(adj) < 253:
+        return None
+    p = adj[-1]
+    r1 = p / adj[-22] - 1.0
+    r3 = p / adj[-64] - 1.0
+    r6 = p / adj[-127] - 1.0
+    r12 = p / adj[-253] - 1.0
+    return ((12.0 * r1 + 4.0 * r3 + 2.0 * r6 + 1.0 * r12) / 19.0) * 100.0
+
+
+def fetch_daa_canary():
+    """Fetch Keller DAA Canary Universe (VWO + AGG) weighted momentum regime signal."""
+    try:
+        vwo_rows, _ = fetch_series("VWO", "2y")
+        agg_rows, _ = fetch_series("AGG", "2y")
+        vwo_pct = _keller_13612w_pct(vwo_rows)
+        agg_pct = _keller_13612w_pct(agg_rows)
+        if vwo_pct is None or agg_pct is None:
+            return None
+        bad = int(vwo_pct <= 0.0) + int(agg_pct <= 0.0)
+        if bad == 0:
+            lamp = "🟢 綠燈 (0/2 正常執行風險策略)"
+        elif bad == 1:
+            lamp = "🟡 黃燈 (1/2 減半加碼、留意總經轉弱)"
+        else:
+            lamp = "🔴 紅燈 (2/2 危機煞車！暫緩抄底、新資金守 SGOV)"
+        return {
+            "vwo_pct": vwo_pct,
+            "agg_pct": agg_pct,
+            "bad": bad,
+            "lamp": lamp,
+        }
+    except Exception:
+        return None
+
+
 def calc_snapshot(rows):
     close = [r["close"] for r in rows]
     adj = [r["adj"] for r in rows]
@@ -436,6 +510,8 @@ def calc_snapshot(rows):
     rsi2 = rsi_wilder(adj, 2)
     rsi14 = rsi_wilder(adj, 14)
     _, bb_up, bb_lo, z20 = bollinger(adj, 20, 2.0)
+    slope20_score, slope20_r2 = calc_slope_r2(adj, 20)
+    slope20_score_prev, slope20_r2_prev = calc_slope_r2(adj[:-1], 20) if len(adj) > 20 else (None, None)
 
     i = len(rows) - 1
     prev_close = close[i - 1] if i >= 1 else close[i]
@@ -489,6 +565,7 @@ def calc_snapshot(rows):
         "ma20": ma20[i],
         "ma60": ma60[i],
         "ma200": ma200[i],
+        "above_ma200": (adj[i] > ma200[i]) if ma200[i] is not None else None,
         "ma20_prev": ma20[i - 1] if i >= 1 else None,
         "ma60_prev": ma60[i - 1] if i >= 1 else None,
         "rsi2": rsi2[i],
@@ -499,6 +576,10 @@ def calc_snapshot(rows):
         "bb_lo": bb_lo[i],
         "bb_up": bb_up[i],
         "z20": z20[i],
+        "slope20_score": slope20_score,
+        "slope20_r2": slope20_r2,
+        "slope20_score_prev": slope20_score_prev,
+        "slope20_r2_prev": slope20_r2_prev,
     }
 
 
@@ -643,6 +724,14 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
             f"🛑溢價{p685:+.2f}%>0.8%強制停手！" if prem_blocked
             else (f"⚠️溢價{p685:+.2f}%超0.5%安全線" if prem_warn else p685_txt)
         )
+        r2_min = float(c685.get("slope_r2_min", 0.25))
+        sc685, r2_685 = s685.get("slope20_score"), s685.get("slope20_r2")
+        sc685_p, r2_685_p = s685.get("slope20_score_prev"), s685.get("slope20_r2_prev")
+        trend_tag = format_trend_tag(sc685, r2_685, r2_min=r2_min)
+        trend_note = (
+            f"斜率×R² {sc685:+.1f}% (R²={r2_685:.2f} {trend_tag})"
+            if sc685 is not None and r2_685 is not None else "斜率×R² N/A"
+        )
         reclaim_ma5 = (
             s685["ma5_p"] is not None
             and s685["ma5_p_prev"] is not None
@@ -653,13 +742,23 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
             alerts.append({
                 "level": 4 if prem_blocked else 5, "key_suffix": "00685L:V3_TRACK_A", "code": "00685L",
                 "headline": "🛑 00685L 多頭右側買點觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3多頭右側買點（5年勝率72.7%｜預算10萬）！",
-                "detail": f"0050站穩季線拉回({s50['min_bias20_5d']:+.1f}%)＋00685L站回MA5({s685['ma5_p']:.2f})｜設-10%硬停損/25日時間停損｜{prem_note}",
+                "detail": f"0050站穩季線拉回({s50['min_bias20_5d']:+.1f}%)＋00685L站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-10%硬停損/25日時間停損｜{prem_note}",
             })
         elif s50["min_rsi14_5d"] < c685.get("track_b_0050_rsi14", 32.0) and reclaim_ma5:
             alerts.append({
                 "level": 4 if prem_blocked else 5, "key_suffix": "00685L:V3_TRACK_B", "code": "00685L",
                 "headline": "🛑 00685L 恐慌反轉觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3恐慌右側反轉買點（PF 2.27｜預算10萬）！",
-                "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜設-12%硬停損｜{prem_note}",
+                "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-12%硬停損｜{prem_note}",
+            })
+
+        # 12Y backtest-verified 20d Log-Slope x R^2 trend-quality regime flip (Sharpe 1.17 / Calmar 1.00 / MDD -25.8%)
+        bull_now = (sc685 is not None and r2_685 is not None and sc685 > 0.0 and r2_685 >= r2_min)
+        bull_prev = (sc685_p is not None and r2_685_p is not None and sc685_p > 0.0 and r2_685_p >= r2_min)
+        if bull_now and not bull_prev and s685["ma20_p"] and s685["price"] > s685["ma20_p"]:
+            alerts.append({
+                "level": 4, "key_suffix": "00685L:SLOPE_R2_TREND", "code": "00685L",
+                "headline": "🛑 00685L 斜率×R²轉強但溢價超標停手！" if prem_blocked else "🟢 00685L 20日斜率×R² 順勢確認（12年正2回測 Sharpe 1.17 / Calmar 1.0）",
+                "detail": f"現價 {s685['price']:.2f} > MA20({s685['ma20_p']:.2f})｜{trend_note}（R²≥{r2_min:.2f} 過濾盤整耗損）｜{prem_note}",
             })
 
         entry_cost = c685.get("entry_cost")
@@ -682,6 +781,12 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                     "level": 5, "key_suffix": "00685L:TP1_HALF", "code": "00685L",
                     "headline": f"💰 00685L 停利 1【賣 50% 轉入 0050】({gain_pct:+.1f}%)",
                     "detail": f"現價 {s685['price']:.2f}（MA20={s685['ma20_p']:.2f}）",
+                })
+            elif sc685 is not None and r2_685 is not None and sc685 < 0.0 and r2_685 >= r2_min:
+                alerts.append({
+                    "level": 4, "key_suffix": "00685L:SLOPE_R2_EXIT", "code": "00685L",
+                    "headline": f"🔴 00685L 20日斜率×R² 趨勢轉空 ({gain_pct:+.1f}%)，留意減碼／停損",
+                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜{trend_note}，避免槓桿趨勢下殺擴大回撤",
                 })
 
     return alerts
@@ -1020,6 +1125,14 @@ def main():
 
     all_alerts.extend(fund_alerts)
 
+    daa_canary = fetch_daa_canary() if args.mode in ("us_close", "daily", "test") else None
+    if daa_canary and daa_canary["bad"] >= 2:
+        all_alerts.append({
+            "level": 4, "key_suffix": "DAA_CANARY:RISK_OFF", "code": "DAA金絲雀",
+            "headline": "🔴 DAA 金絲雀雙轉負 (2/2)！啟動總經防禦煞車",
+            "detail": f"VWO {daa_canary['vwo_pct']:+.2f}% / AGG {daa_canary['agg_pct']:+.2f}%（15年回測 Calmar 0.50）｜暫緩抄底與正2加碼，新資金停泊 SGOV/短債",
+        })
+
     # Deduplicate using hashed keys (zero sensitive strings in alert_state.json)
     new_alerts = []
     for a in all_alerts:
@@ -1093,11 +1206,22 @@ def main():
         pct_406 = (holding_units(cfg, "00406A") * s406["price"]) / total_assets_twd * 100.0
         t713 = " / ".join(str(x["price"]) for x in cfg["custom_strategies"]["00713"]["target_prices"])
         t878 = " / ".join(str(x["price"]) for x in cfg["custom_strategies"]["00878"]["target_prices"])
+        s685_sc, s685_r2 = s685.get("slope20_score"), s685.get("slope20_r2")
+        s685_tr = (
+            f"｜斜率×R² {s685_sc:+.1f}% (R²={s685_r2:.2f} {format_trend_tag(s685_sc, s685_r2)})"
+            if s685_sc is not None and s685_r2 is not None else ""
+        )
 
         lines = [
             f"⏰ {time_str}",
             f"💰 總資產估計：NT$ {total_assets_twd:,.0f}（{len(cfg['holdings'])}檔持股 {holdings_twd/10000:.1f}萬 + 美股預備金 USD {reserve_usd/10000:.0f}萬）",
             f"🚦 債券信用利差：{oas_lamp}｜美債10Y {tnx_snap['price']:.2f}%",
+        ]
+        if daa_canary:
+            lines.append(
+                f"🐤 DAA 金絲雀：{daa_canary['lamp']}（VWO {daa_canary['vwo_pct']:+.2f}% / AGG {daa_canary['agg_pct']:+.2f}%）"
+            )
+        lines.extend([
             "",
             "【1. 核心成長引擎】",
             f"• 0050 {s50['price']:.2f} ({p50_t})｜月乖離 {s50['bias20_pct']:+.2f}% 量比 {s50['vol_ratio']:.1f}x｜下階低接 {t2_50}（差 {(s50['price']/t2_50-1)*100:+.1f}%）",
@@ -1109,10 +1233,10 @@ def main():
             f"• 00406A {s406['price']:.2f} ({p406_t})｜佔總資產 {pct_406:.2f}%（上限3-5%）",
             "",
             "【3. 正2波段與防禦避險】",
-            f"• 00685L {s685['price']:.2f} ({p685_t})｜MA5 {s685['ma5_p']:.2f} / MA20 {s685['ma20_p']:.2f}（V3右側確認+硬停損）",
+            f"• 00685L {s685['price']:.2f} ({p685_t})｜MA5 {s685['ma5_p']:.2f} / MA20 {s685['ma20_p']:.2f}{s685_tr}",
             f"• 投等債：00937B {snaps['00937B']['price']:.2f} ({p937_t})｜00933B {snaps['00933B']['price']:.2f} ({p933_t})",
             f"• 短債/黃金：SGOV ${ssgov['price']:.2f}｜00864B {s864['price']:.2f}｜GLDM ${sgld['price']:.2f}（MA20 ${sgld['ma20_p']:.2f} / MA200 ${sgld['ma200']:.2f}）",
-        ]
+        ])
 
         if all_alerts:
             lines.append(f"\n【⚡ 目前觸發／提醒 ({len(all_alerts)} 筆)】")
@@ -1126,6 +1250,21 @@ def main():
             lines.append("\n【💱 外幣匯率異常】")
             for cur, px, chg, z, d in fx_alerts:
                 lines.append(f"• {cur}/TWD {d} {px:.4f} ({chg:+.2f}%, Z={z:+.2f})")
+
+        trend_codes = [c for c in cfg.get("custom_strategies", {}).keys() if c in snaps][:8]
+        trend_lines = []
+        for code in trend_codes:
+            sn = snaps[code]
+            sc, r2 = sn.get("slope20_score"), sn.get("slope20_r2")
+            if sc is None or r2 is None:
+                continue
+            ma200_flag = "站上年線" if sn.get("above_ma200") else ("破年線" if sn.get("above_ma200") is False else "年線N/A")
+            trend_lines.append(
+                f"• {code}: {sc:+.1f}% (R²={r2:.2f} {format_trend_tag(sc, r2)})｜{ma200_flag}"
+            )
+        if trend_lines:
+            lines.append("\n【🧭 趨勢品質與年線健檢 (20日斜率×R²)】")
+            lines.extend(trend_lines)
 
         tw_chip_codes = [
             code for code, spec in cfg.get("custom_strategies", {}).items()
