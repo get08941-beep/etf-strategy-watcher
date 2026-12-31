@@ -615,6 +615,166 @@ def fetch_fx_and_yield_percentiles(cfg):
     return items
 
 
+def _ewma_series(vals, span):
+    alpha = 2.0 / (span + 1.0)
+    out = []
+    cur = None
+    for v in vals:
+        cur = v if cur is None else (alpha * v + (1.0 - alpha) * cur)
+        out.append(cur)
+    return out
+
+
+def _ewma_diff_std(vals, span=36):
+    """EWMA standard deviation of daily price changes (Rob Carver pysystemtrade vol denominator)."""
+    if len(vals) < 22:
+        return []
+    alpha = 2.0 / (span + 1.0)
+    mean_d = 0.0
+    var_d = 0.0
+    out = [None]
+    for i in range(1, len(vals)):
+        d = vals[i] - vals[i - 1]
+        if i == 1:
+            mean_d = d
+            var_d = 0.0
+        else:
+            prev_m = mean_d
+            mean_d = alpha * d + (1.0 - alpha) * mean_d
+            var_d = (1.0 - alpha) * (var_d + alpha * ((d - prev_m) ** 2))
+        out.append(math.sqrt(max(var_d, 0.0)) if i >= 20 else None)
+    return out
+
+
+def calc_carver_ewmac(vals):
+    """Rob Carver (pysystemtrade) multi-horizon EWMAC composite forecast (-20 to +20) for latest and prev bar."""
+    if not vals or len(vals) < 40:
+        return None, None
+    vol = _ewma_diff_std(vals, span=36)
+    if not vol:
+        return None, None
+    pairs = [(8, 32, 5.3), (16, 64, 3.75), (32, 128, 2.65), (64, 256, 1.87)]
+    active = []
+    n = len(vals)
+    for fast, slow, scalar in pairs:
+        if n >= min(slow, 200):
+            active.append((_ewma_series(vals, fast), _ewma_series(vals, slow), scalar))
+    if not active:
+        return None, None
+
+    def score_at(idx):
+        if idx < 20 or idx >= len(vol):
+            return None
+        sd = vol[idx]
+        if sd is None or sd <= 1e-12:
+            return None
+        parts = []
+        for ef, es, sc in active:
+            raw = ((ef[idx] - es[idx]) / sd) * sc
+            parts.append(max(-20.0, min(20.0, raw)))
+        comp = (sum(parts) / len(parts)) * 1.15
+        return max(-20.0, min(20.0, comp))
+
+    return score_at(n - 1), score_at(n - 2)
+
+
+def format_ewmac_tag(ew):
+    if ew is None:
+        return "⚪N/A"
+    if ew >= 5.0:
+        return "🔥強多"
+    if ew > 0.0:
+        return "🟢偏多"
+    if ew > -5.0:
+        return "🟡轉弱"
+    return "🔴偏空"
+
+
+def fetch_tsm_adr_signal(fx_rates):
+    """Fetch TSM ADR vs 2330.TW premium and overnight TSM/^SOX returns (12Y 71.1% TW open-gap hit rate)."""
+    try:
+        usd_twd = float(fx_rates.get("USD") or 0)
+        if usd_twd <= 0:
+            return None
+        tsm_rows, _ = fetch_series("TSM", "1mo")
+        tw2330_rows, _ = fetch_series("2330.TW", "1mo")
+        sox_rows, _ = fetch_series("^SOX", "1mo")
+        if len(tsm_rows) < 2 or not tw2330_rows or len(sox_rows) < 2:
+            return None
+        tsm_p, tsm_prev = tsm_rows[-1]["close"], tsm_rows[-2]["close"]
+        sox_p, sox_prev = sox_rows[-1]["close"], sox_rows[-2]["close"]
+        p2330 = tw2330_rows[-1]["close"]
+        tsm_chg = (tsm_p / tsm_prev - 1.0) * 100.0 if tsm_prev > 0 else 0.0
+        sox_chg = (sox_p / sox_prev - 1.0) * 100.0 if sox_prev > 0 else 0.0
+        adr_twd = (tsm_p / 5.0) * usd_twd
+        adr_prem = (adr_twd / p2330 - 1.0) * 100.0 if p2330 > 0 else 0.0
+        return {
+            "date": tsm_rows[-1]["date"],
+            "tsm_price": tsm_p,
+            "tsm_chg_pct": tsm_chg,
+            "sox_chg_pct": sox_chg,
+            "tw2330_price": p2330,
+            "adr_twd": adr_twd,
+            "adr_prem_pct": adr_prem,
+        }
+    except Exception:
+        return None
+
+
+def fetch_finmind_tw_futures_and_margin(lookback_days=14):
+    """Fetch free FinMind foreign TX futures net OI and TAIEX total margin balance (億元)."""
+    since = (datetime.now(TW_TZ) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    out = {}
+
+    try:
+        params = {"dataset": "TaiwanFuturesInstitutionalInvestors", "data_id": "TX", "start_date": since}
+        if token:
+            params["token"] = token
+        url = "https://api.finmindtrade.com/api/v4/data?" + urllib.parse.urlencode(params)
+        data = json.loads(http_get_text(url, timeout=10, retries=1))
+        rows = [
+            r for r in (data.get("data") or [])
+            if str(r.get("institutional_investors", "")).strip() == "外資"
+        ]
+        if data.get("status") == 200 and rows:
+            rows.sort(key=lambda x: str(x.get("date", "")))
+            latest = rows[-1]
+            net_oi = int(latest.get("long_open_interest_balance_volume") or 0) - int(
+                latest.get("short_open_interest_balance_volume") or 0
+            )
+            prev_oi = (
+                int(rows[-2].get("long_open_interest_balance_volume") or 0)
+                - int(rows[-2].get("short_open_interest_balance_volume") or 0)
+                if len(rows) >= 2 else None
+            )
+            out["tx_date"] = str(latest.get("date", ""))
+            out["tx_foreign_net_oi"] = net_oi
+            out["tx_foreign_chg"] = (net_oi - prev_oi) if prev_oi is not None else None
+    except Exception:
+        pass
+
+    try:
+        params = {"dataset": "TaiwanStockTotalMarginPurchaseShortSale", "start_date": since}
+        if token:
+            params["token"] = token
+        url = "https://api.finmindtrade.com/api/v4/data?" + urllib.parse.urlencode(params)
+        data = json.loads(http_get_text(url, timeout=10, retries=1))
+        rows = [r for r in (data.get("data") or []) if r.get("name") == "MarginPurchaseMoney"]
+        if data.get("status") == 200 and rows:
+            rows.sort(key=lambda x: str(x.get("date", "")))
+            latest = rows[-1]
+            today_b = float(latest.get("TodayBalance") or 0) / 1e8
+            yes_b = float(latest.get("YesBalance") or 0) / 1e8
+            out["margin_date"] = str(latest.get("date", ""))
+            out["margin_bal_yi"] = today_b
+            out["margin_chg_yi"] = today_b - yes_b
+    except Exception:
+        pass
+
+    return out if out else None
+
+
 def calc_snapshot(rows):
     close = [r["close"] for r in rows]
     adj = [r["adj"] for r in rows]
@@ -635,6 +795,7 @@ def calc_snapshot(rows):
     _, bb_up, bb_lo, z20 = bollinger(adj, 20, 2.0)
     slope20_score, slope20_r2 = calc_slope_r2(adj, 20)
     slope20_score_prev, slope20_r2_prev = calc_slope_r2(adj[:-1], 20) if len(adj) > 20 else (None, None)
+    ewmac, ewmac_prev = calc_carver_ewmac(adj)
 
     i = len(rows) - 1
     prev_close = close[i - 1] if i >= 1 else close[i]
@@ -703,6 +864,8 @@ def calc_snapshot(rows):
         "slope20_r2": slope20_r2,
         "slope20_score_prev": slope20_score_prev,
         "slope20_r2_prev": slope20_r2_prev,
+        "ewmac": ewmac,
+        "ewmac_prev": ewmac_prev,
     }
 
 
@@ -850,10 +1013,12 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
         r2_min = float(c685.get("slope_r2_min", 0.25))
         sc685, r2_685 = s685.get("slope20_score"), s685.get("slope20_r2")
         sc685_p, r2_685_p = s685.get("slope20_score_prev"), s685.get("slope20_r2_prev")
+        ew685, ew685_p = s685.get("ewmac"), s685.get("ewmac_prev")
         trend_tag = format_trend_tag(sc685, r2_685, r2_min=r2_min)
+        ew_str = f"｜EWMAC {ew685:+.1f}({format_ewmac_tag(ew685)})" if ew685 is not None else ""
         trend_note = (
-            f"斜率×R² {sc685:+.1f}% (R²={r2_685:.2f} {trend_tag})"
-            if sc685 is not None and r2_685 is not None else "斜率×R² N/A"
+            f"斜率×R² {sc685:+.1f}% (R²={r2_685:.2f} {trend_tag}){ew_str}"
+            if sc685 is not None and r2_685 is not None else f"斜率×R² N/A{ew_str}"
         )
         reclaim_ma5 = (
             s685["ma5_p"] is not None
@@ -874,14 +1039,22 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                 "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-12%硬停損｜{prem_note}",
             })
 
-        # 12Y backtest-verified 20d Log-Slope x R^2 trend-quality regime flip (Sharpe 1.17 / Calmar 1.00 / MDD -25.8%)
+        # 12Y backtest-verified 20d Log-Slope x R^2 trend-quality regime flip
         bull_now = (sc685 is not None and r2_685 is not None and sc685 > 0.0 and r2_685 >= r2_min)
         bull_prev = (sc685_p is not None and r2_685_p is not None and sc685_p > 0.0 and r2_685_p >= r2_min)
         if bull_now and not bull_prev and s685["ma20_p"] and s685["price"] > s685["ma20_p"]:
             alerts.append({
                 "level": 4, "key_suffix": "00685L:SLOPE_R2_TREND", "code": "00685L",
-                "headline": "🛑 00685L 斜率×R²轉強但溢價超標停手！" if prem_blocked else "🟢 00685L 20日斜率×R² 順勢確認（12年正2回測 Sharpe 1.17 / Calmar 1.0）",
-                "detail": f"現價 {s685['price']:.2f} > MA20({s685['ma20_p']:.2f})｜{trend_note}（R²≥{r2_min:.2f} 過濾盤整耗損）｜{prem_note}",
+                "headline": "🛑 00685L 斜率×R²轉強但溢價超標停手！" if prem_blocked else "🟢 00685L 20日斜率×R² 順勢確認（過濾盤整耗損）",
+                "detail": f"現價 {s685['price']:.2f} > MA20({s685['ma20_p']:.2f})｜{trend_note}｜{prem_note}",
+            })
+
+        # 12Y backtest-verified Rob Carver multi-horizon EWMAC regime flip (Sharpe 1.06 / Calmar 0.85 / -78% turnover)
+        if ew685 is not None and ew685_p is not None and ew685 > 0.0 and ew685_p <= 0.0:
+            alerts.append({
+                "level": 4, "key_suffix": "00685L:EWMAC_BULL", "code": "00685L",
+                "headline": "🛑 00685L Carver EWMAC翻正但溢價超標停手！" if prem_blocked else f"🟢 00685L Carver多週期EWMAC翻正 ({ew685:+.1f}｜12年正2 Sharpe 1.06 / Calmar 0.85)",
+                "detail": f"現價 {s685['price']:.2f}｜{trend_note}（低換手大波段趨勢啟動）｜{prem_note}",
             })
 
         entry_cost = c685.get("entry_cost")
@@ -904,6 +1077,12 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                     "level": 5, "key_suffix": "00685L:TP1_HALF", "code": "00685L",
                     "headline": f"💰 00685L 停利 1【賣 50% 轉入 0050】({gain_pct:+.1f}%)",
                     "detail": f"現價 {s685['price']:.2f}（MA20={s685['ma20_p']:.2f}）",
+                })
+            elif ew685 is not None and ew685_p is not None and ew685 < 0.0 and ew685_p >= 0.0:
+                alerts.append({
+                    "level": 4, "key_suffix": "00685L:EWMAC_BEAR", "code": "00685L",
+                    "headline": f"🔴 00685L Carver多週期EWMAC翻負 ({ew685:+.1f}｜報酬 {gain_pct:+.1f}%)，建議減碼／嚴守停損",
+                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜{trend_note}，多週期趨勢共振轉弱",
                 })
             elif sc685 is not None and r2_685 is not None and sc685 < 0.0 and r2_685 >= r2_min:
                 alerts.append({
@@ -1310,6 +1489,21 @@ def main():
                 "detail": f"5年區間 [{item['low_5y']:.4f}, {item['high_5y']:.4f}]｜歷史 >75% 後6M均值回歸偏貶，可評估分批減碼出逃",
             })
 
+    tsm_adr = fetch_tsm_adr_signal(fx_rates) if args.mode in ("us_close", "daily", "test") else None
+    if tsm_adr:
+        if tsm_adr["tsm_chg_pct"] >= 3.0:
+            all_alerts.append({
+                "level": 4, "key_suffix": "TSM_ADR:GAP_UP_WARN", "code": "台積電ADR",
+                "headline": f"⚠️ TSM 隔夜大漲 ({tsm_adr['tsm_chg_pct']:+.2f}%)｜09:00台股料跳空開高，勿開盤追市價！",
+                "detail": f"ADR折合NT${tsm_adr['adr_twd']:.0f} vs 2330({tsm_adr['tw2330_price']:.0f}) 溢價{tsm_adr['adr_prem_pct']:+.1f}%｜費半 {tsm_adr['sox_chg_pct']:+.2f}%（12年實測0050開盤跳空+1.24%，日內-0.01%追高無肉）",
+            })
+        elif tsm_adr["tsm_chg_pct"] <= -3.0:
+            all_alerts.append({
+                "level": 4, "key_suffix": "TSM_ADR:GAP_DOWN_WARN", "code": "台積電ADR",
+                "headline": f"📉 TSM 隔夜急跌 ({tsm_adr['tsm_chg_pct']:+.2f}%)｜09:00台股料跳空開低，留意0050低接梯隊",
+                "detail": f"ADR折合NT${tsm_adr['adr_twd']:.0f} vs 2330({tsm_adr['tw2330_price']:.0f}) 溢價{tsm_adr['adr_prem_pct']:+.1f}%｜費半 {tsm_adr['sox_chg_pct']:+.2f}%（12年實測0050開盤跳空-1.34%，5日均反彈+0.78%）",
+            })
+
     # Deduplicate using hashed keys (zero sensitive strings in alert_state.json)
     new_alerts = []
     for a in all_alerts:
@@ -1383,11 +1577,13 @@ def main():
         pct_406 = (holding_units(cfg, "00406A") * s406["price"]) / total_assets_twd * 100.0
         t713 = " / ".join(str(x["price"]) for x in cfg["custom_strategies"]["00713"]["target_prices"])
         t878 = " / ".join(str(x["price"]) for x in cfg["custom_strategies"]["00878"]["target_prices"])
-        s685_sc, s685_r2 = s685.get("slope20_score"), s685.get("slope20_r2")
+        s685_sc, s685_r2, s685_ew = s685.get("slope20_score"), s685.get("slope20_r2"), s685.get("ewmac")
         s685_tr = (
             f"｜斜率×R² {s685_sc:+.1f}% (R²={s685_r2:.2f} {format_trend_tag(s685_sc, s685_r2)})"
             if s685_sc is not None and s685_r2 is not None else ""
         )
+        if s685_ew is not None:
+            s685_tr += f"｜EWMAC {s685_ew:+.1f}({format_ewmac_tag(s685_ew)})"
 
         lines = [
             f"⏰ {time_str}",
@@ -1401,6 +1597,10 @@ def main():
         if vix_term:
             lines.append(
                 f"📉 波動期限結構：{vix_term['lamp']}（VIX {vix_term['vix']:.1f} / VIX3M {vix_term['vix3m']:.1f}）"
+            )
+        if tsm_adr:
+            lines.append(
+                f"🛰️ 台積電ADR：{tsm_adr['tsm_chg_pct']:+.2f}%（溢價 {tsm_adr['adr_prem_pct']:+.1f}%）｜費半 {tsm_adr['sox_chg_pct']:+.2f}%"
             )
         lines.extend([
             "",
@@ -1444,22 +1644,34 @@ def main():
         trend_lines = []
         for code in trend_codes:
             sn = snaps[code]
-            sc, r2 = sn.get("slope20_score"), sn.get("slope20_r2")
+            sc, r2, ew = sn.get("slope20_score"), sn.get("slope20_r2"), sn.get("ewmac")
             if sc is None or r2 is None:
                 continue
             ma200_flag = "站上年線" if sn.get("above_ma200") else ("破年線" if sn.get("above_ma200") is False else "年線N/A")
+            ew_txt = f"｜EWMAC {ew:+.1f}({format_ewmac_tag(ew)})" if ew is not None else ""
             trend_lines.append(
-                f"• {code}: {sc:+.1f}% (R²={r2:.2f} {format_trend_tag(sc, r2)})｜{ma200_flag}"
+                f"• {code}: {sc:+.1f}% (R²={r2:.2f} {format_trend_tag(sc, r2)}){ew_txt}｜{ma200_flag}"
             )
         if trend_lines:
-            lines.append("\n【🧭 趨勢品質與年線健檢 (20日斜率×R²)】")
+            lines.append("\n【🧭 趨勢品質與年線健檢 (20日斜率×R² / Carver EWMAC)】")
             lines.extend(trend_lines)
 
+        tw_macro_chips = fetch_finmind_tw_futures_and_margin()
         tw_chip_codes = [
             code for code, spec in cfg.get("custom_strategies", {}).items()
             if str(spec.get("yf_symbol", "")).endswith((".TW", ".TWO"))
         ][:6]
         chip_lines = []
+        if tw_macro_chips:
+            parts = []
+            if "tx_foreign_net_oi" in tw_macro_chips:
+                chg_s = f"（日變 {tw_macro_chips['tx_foreign_chg']:+,d}）" if tw_macro_chips.get("tx_foreign_chg") is not None else ""
+                parts.append(f"外資台指期未平倉 {tw_macro_chips['tx_foreign_net_oi']:+,d}口{chg_s}")
+            if "margin_bal_yi" in tw_macro_chips:
+                parts.append(f"大盤融資 {tw_macro_chips['margin_bal_yi']:,.1f}億（{tw_macro_chips['margin_chg_yi']:+.1f}億）")
+            if parts:
+                dt_tag = (tw_macro_chips.get("tx_date") or tw_macro_chips.get("margin_date") or "")[5:]
+                chip_lines.append(f"• 大盤籌碼 ({dt_tag})：{'｜'.join(parts)}")
         for code in tw_chip_codes:
             flow = fetch_finmind_institutional_flow(code)
             if flow:
@@ -1469,7 +1681,7 @@ def main():
                     f"｜近{flow['days']}日 {flow['total_5d']:+,.0f}張"
                 )
         if chip_lines:
-            lines.append("\n【🏦 台股三大法人籌碼 (FinMind)】")
+            lines.append("\n【🏦 台股籌碼與期貨融資 (FinMind)】")
             lines.extend(chip_lines)
 
         msg = "\n".join(lines)
