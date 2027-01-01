@@ -1106,15 +1106,16 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                 })
 
     # 5. Zero-latency TWSE ETF deep-discount bargain scanner (reuses all_etf.txt)
-    tw_etf_codes = []
-    for code, spec in cs.items():
-        if str(spec.get("yf_symbol", "")).endswith((".TW", ".TWO")) and code not in tw_etf_codes:
-            tw_etf_codes.append(code)
-    for h in cfg.get("holdings", []):
-        if h.get("category") == "國內ETF" and h["code"] not in tw_etf_codes:
-            tw_etf_codes.append(h["code"])
+    # Strictly whitelist ONLY TW ETFs with active planned buy ladders/targets (e.g. 0050/00713/00878);
+    # NEVER trigger bargain-buy alerts on long-duration bonds (00931B/00687B), no-add satellites (00406A),
+    # FX-unhedged short bonds (00864B), leveraged ETFs (00685L), or green-light IG bonds (00937B/00933B).
+    buy_eligible_tw = [
+        code for code, spec in cs.items()
+        if str(spec.get("yf_symbol", "")).endswith((".TW", ".TWO"))
+        and (spec.get("tiers") or spec.get("target_prices"))
+    ]
     deep_disc_th = float(cfg.get("twse_deep_discount_pct", -0.50))
-    for code in tw_etf_codes:
+    for code in buy_eligible_tw:
         info = twse_nav.get(code)
         if not info:
             continue
