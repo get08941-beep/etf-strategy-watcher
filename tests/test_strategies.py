@@ -128,6 +128,7 @@ def make_snap(
     ma60=95.0,
     ma200=90.0,
     ma200_prev=None,
+    ma200_history=None,
     bb_up_p=115.0,
     bias20_pct=0.0,
     min_bias20_5d=0.0,
@@ -184,6 +185,7 @@ def make_snap(
         "ma60": ma60,
         "ma200": ma200,
         "ma200_prev": ma200 if ma200_prev is None else ma200_prev,
+        "ma200_history": ma200_history,
         "above_ma200": price > ma200,
         "ma20_prev": ma20_p,
         "ma60_prev": ma60,
@@ -446,12 +448,23 @@ class TestStrategyInvariants(unittest.TestCase):
         self.assertFalse(any("0050:DD52W_" in a["key_suffix"] for a in alerts_dd_flat))
 
     def test_0050_core_leverage_ma200_switch_on_off_and_gates(self):
-        """Option 2 Pillar 3: MA200 70/30 switch fires on crossings, respects 00685L premium & Macro Gate on ON,
-        and NEVER blocks protective OFF switch.
+        """Option 2 Pillar 3: MA200 ±1.5% 2-day confirmation hysteresis switch cuts whipsaws,
+        respects 00685L premium & Macro Gate on ON, and NEVER blocks protective OFF switch.
         """
         cfg = make_synthetic_cfg()
-        # Cross ABOVE MA200 -> ON
-        snaps_on = {"0050": make_snap(price=101.0, prev_close=99.0, prev_adj=99.0, ma200=100.0, ma200_prev=100.0)}
+
+        # Day 1 above +1.5% (101.8 vs MA200=100.0) -> still OFF (streak_on=1), must NOT fire yet
+        hist_day1_on = [(95.0, 100.0), (101.8, 100.0)]
+        snaps_day1_on = {"0050": make_snap(price=101.8, ma200=100.0, ma200_history=hist_day1_on)}
+        alerts_d1 = mp.evaluate_custom_tw_strategies(cfg, snaps_day1_on, {}, total_twd=1_000_000, is_friday=False)
+        self.assertFalse(any("CORE_LEV_ON" in a["key_suffix"] for a in alerts_d1))
+        st_d1 = mp.calc_0050_core_leverage_status(snaps_day1_on["0050"])
+        self.assertFalse(st_d1["on"])
+        self.assertEqual(st_d1["streak_on"], 1)
+
+        # Day 2 consecutive above +1.5% (102.0 vs 100.0) -> fires CORE_LEV_ON
+        hist_day2_on = [(95.0, 100.0), (101.8, 100.0), (102.0, 100.0)]
+        snaps_on = {"0050": make_snap(price=102.0, prev_close=101.8, ma200=100.0, ma200_history=hist_day2_on)}
         alerts_on = mp.evaluate_custom_tw_strategies(cfg, snaps_on, {}, total_twd=1_000_000, is_friday=False)
         buy_on, _ = mp.classify_alerts(alerts_on)
         self.assertTrue(any(a["key_suffix"] == "0050:CORE_LEV_ON" for a in buy_on))
@@ -466,8 +479,21 @@ class TestStrategyInvariants(unittest.TestCase):
         buy_gated_on, _ = mp.classify_alerts(gated_on)
         self.assertFalse(any("CORE_LEV_ON" in a["key_suffix"] for a in buy_gated_on))
 
-        # Cross BELOW MA200 -> protective OFF switch NEVER blocked even under DAA red + VIX panic
-        snaps_off = {"0050": make_snap(price=99.0, prev_close=101.0, prev_adj=101.0, ma200=100.0, ma200_prev=100.0)}
+        # Whipsaw dip inside ±1.5% neutral band (99.0 vs 100.0) -> stays ON, no OFF alert
+        hist_whipsaw = [(105.0, 100.0), (99.0, 100.0), (99.2, 100.0)]
+        st_whip = mp.calc_0050_core_leverage_status(make_snap(price=99.2, ma200=100.0, ma200_history=hist_whipsaw))
+        self.assertTrue(st_whip["on"])
+        self.assertFalse(st_whip["crossed_off"])
+
+        # Day 1 below -1.5% (98.0 vs 100.0) -> still ON (streak_off=1), no OFF alert yet
+        hist_d1_off = [(105.0, 100.0), (98.0, 100.0)]
+        st_d1_off = mp.calc_0050_core_leverage_status(make_snap(price=98.0, ma200=100.0, ma200_history=hist_d1_off))
+        self.assertTrue(st_d1_off["on"])
+        self.assertEqual(st_d1_off["streak_off"], 1)
+
+        # Day 2 consecutive below -1.5% (97.5 vs 100.0) -> fires protective CORE_LEV_OFF (NEVER blocked!)
+        hist_d2_off = [(105.0, 100.0), (98.0, 100.0), (97.5, 100.0)]
+        snaps_off = {"0050": make_snap(price=97.5, prev_close=98.0, ma200=100.0, ma200_history=hist_d2_off)}
         alerts_off = mp.evaluate_custom_tw_strategies(cfg, snaps_off, {}, total_twd=1_000_000, is_friday=False)
         gated_off = mp.apply_macro_gates(alerts_off, daa_canary={"bad": 2}, vix_term={"panic_brake": True, "ratio": 1.10})
         self.assertTrue(any(a["key_suffix"] == "0050:CORE_LEV_OFF" and not a.get("blocked") and a["level"] == 5 for a in gated_off))

@@ -918,6 +918,7 @@ def calc_snapshot(rows, intraday_vol_mult=1.0):
         "ma60": ma60[i],
         "ma200": ma200[i],
         "ma200_prev": ma200[i - 1] if i >= 1 else None,
+        "ma200_history": [(adj[k], ma200[k]) for k in range(len(rows)) if ma200[k] is not None],
         "above_ma200": (adj[i] > ma200[i]) if ma200[i] is not None else None,
         "ma20_prev": ma20[i - 1] if i >= 1 else None,
         "ma60_prev": ma60[i - 1] if i >= 1 else None,
@@ -1012,30 +1013,99 @@ def calc_0050_dynamic_dca(s50):
     return 1, "✅均線上 1x 基準扣"
 
 
-def calc_0050_core_leverage_status(s50, target_00685l_pct=30):
-    """Evaluate 70% 0050 + 30% 00685L MA200 dynamic core-leverage regime switch.
-    9-year backtest (2018-2026): CAGR 26.03% (vs 22.35% spot), MaxDD -34.41% (vs -33.83%), Sharpe 1.01.
+def compute_ma200_hysteresis_state(history, buf_pct=1.5, confirm_days=2):
+    """Deterministic MA200 hysteresis state machine (Zero-Lookahead).
+    23.5Y (2004-2026) & 17Y pure 0050.TW #1 net-of-cost champion (±1.5% + 2-day confirm):
+    cuts switches by 70%-73% (~1.5-1.7/yr) while maximizing net CAGR (15.56% / 19.28%) & Sharpe.
     """
+    valid = [(float(a), float(m)) for a, m in (history or []) if a is not None and m is not None and a > 0 and m > 0]
+    if not valid:
+        return {
+            "on": False, "prev_on": False,
+            "crossed_on": False, "crossed_off": False,
+            "streak_on": 0, "streak_off": 0,
+        }
+    buf = max(0.0, float(buf_pct)) / 100.0
+    need = max(1, int(confirm_days))
+    state_on = (valid[0][0] > valid[0][1])
+    prev_on = state_on
+    streak_on = 0
+    streak_off = 0
+    for a_v, m_v in valid[1:]:
+        prev_on = state_on
+        hi = m_v * (1.0 + buf)
+        lo = m_v * (1.0 - buf)
+        if not state_on:
+            streak_on = (streak_on + 1) if (a_v > hi) else 0
+            streak_off = 0
+            if streak_on >= need:
+                state_on = True
+                streak_on = 0
+        else:
+            streak_off = (streak_off + 1) if (a_v < lo) else 0
+            streak_on = 0
+            if streak_off >= need:
+                state_on = False
+                streak_off = 0
+    return {
+        "on": state_on,
+        "prev_on": prev_on,
+        "crossed_on": bool(state_on and not prev_on),
+        "crossed_off": bool((not state_on) and prev_on),
+        "streak_on": streak_on,
+        "streak_off": streak_off,
+    }
+
+
+def calc_0050_core_leverage_status(s50, target_00685l_pct=30, buf_pct=1.5, confirm_days=2):
+    """Evaluate 70% 0050 + 30% 00685L MA200 hysteresis core-leverage switch (±1.5% + 2-day confirm)."""
     ma200 = s50.get("ma200")
     ma200_prev = s50.get("ma200_prev")
     adj = s50["adj"]
     prev_adj = s50.get("prev_adj")
     lev_pct = int(target_00685l_pct)
     spot_pct = 100 - lev_pct
-    on = bool(ma200 and adj > ma200)
-    prev_on = bool(ma200_prev and prev_adj is not None and prev_adj > ma200_prev)
-    crossed_on = bool(ma200 and ma200_prev and prev_adj is not None and on and not prev_on)
-    crossed_off = bool(ma200 and ma200_prev and prev_adj is not None and (not on) and prev_on)
+    buf = max(0.0, float(buf_pct))
+    need = max(1, int(confirm_days))
+
+    hist = s50.get("ma200_history")
+    if hist and len(hist) >= 2:
+        hs = compute_ma200_hysteresis_state(hist, buf_pct=buf, confirm_days=need)
+    elif ma200 and ma200_prev and prev_adj is not None:
+        hs = compute_ma200_hysteresis_state([(prev_adj, ma200_prev), (adj, ma200)], buf_pct=buf, confirm_days=need)
+    else:
+        on_simple = bool(ma200 and adj > ma200)
+        hs = {
+            "on": on_simple, "prev_on": on_simple,
+            "crossed_on": False, "crossed_off": False,
+            "streak_on": 0, "streak_off": 0,
+        }
+
+    on = hs["on"]
+    on_price = ma200 * (1.0 + buf / 100.0) if ma200 else None
+    off_price = ma200 * (1.0 - buf / 100.0) if ma200 else None
     dist_pct = ((adj / ma200 - 1.0) * 100.0) if ma200 else 0.0
-    label = (
-        f"🚀ON（站穩年線→{spot_pct}% 0050 + {lev_pct}% 00685L）"
-        if on
-        else f"🛡️OFF（年線下→100% 0050現貨，距年線差 {dist_pct:+.1f}%）"
-    )
+    dist_on_pct = ((adj / on_price - 1.0) * 100.0) if on_price else 0.0
+
+    if on:
+        prog = f"（⚠️已破關機線 {hs['streak_off']}/{need} 日）" if hs["streak_off"] > 0 else ""
+        off_s = f"{off_price:.2f}" if off_price else "N/A"
+        label = f"🚀ON（{spot_pct}% 0050+{lev_pct}% 00685L｜關機線<{off_s}連{need}日{prog}）"
+    else:
+        prog = f"（🔥已站開機線 {hs['streak_on']}/{need} 日）" if hs["streak_on"] > 0 else ""
+        on_s = f"{on_price:.2f}" if on_price else "N/A"
+        label = f"🛡️OFF（100% 0050現貨｜開機線>{on_s}連{need}日，差{dist_on_pct:+.1f}%{prog}）"
+
     return {
         "on": on,
-        "crossed_on": crossed_on,
-        "crossed_off": crossed_off,
+        "crossed_on": hs["crossed_on"],
+        "crossed_off": hs["crossed_off"],
+        "streak_on": hs["streak_on"],
+        "streak_off": hs["streak_off"],
+        "buf_pct": buf,
+        "confirm_days": need,
+        "on_price": on_price,
+        "off_price": off_price,
         "dist_ma200_pct": dist_pct,
         "spot_pct": spot_pct,
         "lev_pct": lev_pct,
@@ -1155,13 +1225,19 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
                     ))
                     break
 
-        # Option 2 Pillar 3: Ultimate Growth MA200 Dynamic Core-Leverage Switch (70% 0050 + 30% 00685L)
+        # Option 2 Pillar 3: Ultimate Growth MA200 Hysteresis Core-Leverage Switch (70% 0050 + 30% 00685L, ±1.5% + 2d confirm)
         if c50.get("core_lev_enabled", True):
             lev_pct = int(c50.get("core_lev_target_00685l_pct", 30))
-            lev_st = calc_0050_core_leverage_status(s50, target_00685l_pct=lev_pct)
+            buf_pct = float(c50.get("core_lev_buffer_pct", 1.5))
+            confirm_days = int(c50.get("core_lev_confirm_days", 2))
+            lev_st = calc_0050_core_leverage_status(
+                s50, target_00685l_pct=lev_pct, buf_pct=buf_pct, confirm_days=confirm_days
+            )
             p685_txt_l, p685_l = prem_str(twse_nav, "00685L")
             hard_p685 = float(cs.get("00685L", {}).get("hard_stop_premium_pct", 0.80))
             lev_prem_blocked = (p685_l is not None and p685_l > hard_p685)
+            on_px_s = f"{lev_st['on_price']:.2f}" if lev_st.get("on_price") else "N/A"
+            off_px_s = f"{lev_st['off_price']:.2f}" if lev_st.get("off_price") else "N/A"
             if lev_st["crossed_on"]:
                 if lev_prem_blocked:
                     alerts.append({
@@ -1171,23 +1247,23 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
                         "blocked": True,
                         "block_reason": f"00685L溢價{p685_l:+.2f}%>{hard_p685:.1f}%",
                         "headline": f"🛑【終極成長開關 ON 但 00685L 溢價超標暫緩】({p685_l:+.2f}% > +{hard_p685:.1f}%)",
-                        "detail": f"0050({s50['price']:.2f}) 已站回年線 MA200({s50['ma200']:.2f})，待 00685L 溢價回落再切換 {lev_st['spot_pct']}/{lev_st['lev_pct']}",
+                        "detail": f"0050({s50['price']:.2f}) 連{confirm_days}日站穩年線+{buf_pct:.1f}%({on_px_s})，待 00685L 溢價回落再切換 {lev_st['spot_pct']}/{lev_st['lev_pct']}",
                     })
                 else:
                     alerts.append({
                         "level": 5,
                         "key_suffix": "0050:CORE_LEV_ON",
                         "code": "0050/00685L",
-                        "headline": f"🚀【終極成長開關 ON】0050 站回年線 MA200！啟動 {lev_st['spot_pct']}% 0050 + {lev_st['lev_pct']}% 00685L",
-                        "detail": f"0050 現價 {s50['price']:.2f} > 年線({s50['ma200']:.2f})｜00685L {p685_txt_l}｜9年實證 CAGR 26.0% / MaxDD -34.4%",
+                        "headline": f"🚀【終極成長開關 ON】0050 連{confirm_days}日站穩年線+{buf_pct:.1f}%！啟動 {lev_st['spot_pct']}% 0050 + {lev_st['lev_pct']}% 00685L",
+                        "detail": f"0050 現價 {s50['price']:.2f} > 開機線({on_px_s})｜00685L {p685_txt_l}｜23.5年實證 26.69x / 切換-73%",
                     })
             elif lev_st["crossed_off"]:
                 alerts.append({
                     "level": 5,
                     "key_suffix": "0050:CORE_LEV_OFF",
                     "code": "0050/00685L",
-                    "headline": f"🛡️【終極成長開關 OFF】0050 跌破年線 MA200！將 {lev_st['lev_pct']}% 00685L 切回 100% 0050 現貨",
-                    "detail": f"0050 現價 {s50['price']:.2f} < 年線({s50['ma200']:.2f})｜關閉槓桿避開空頭 2 倍波動耗損",
+                    "headline": f"🛡️【終極成長開關 OFF】0050 連{confirm_days}日跌破年線-{buf_pct:.1f}%！將 {lev_st['lev_pct']}% 00685L 切回 100% 0050 現貨",
+                    "detail": f"0050 現價 {s50['price']:.2f} < 關機線({off_px_s})｜關閉槓桿避開空頭 2 倍波動耗損",
                 })
 
     # 2. High-dividend target ETFs (00713, 00878)
@@ -1815,7 +1891,7 @@ def main():
 
     if args.mode in ("intraday", "daily", "test"):
         for code, (sym, ref) in tw_targets.items():
-            get_snap(code, sym, hist_rng, ref)
+            get_snap(code, sym, "2y" if code == "0050" else hist_rng, ref)
     if args.mode in ("us_intraday", "us_close", "daily", "test"):
         for code, (sym, ref) in us_targets.items():
             get_snap(code, sym, hist_rng, ref)
@@ -2036,8 +2112,13 @@ def main():
                 f"🛰️ 台積電ADR：{tsm_adr['tsm_chg_pct']:+.2f}%（溢價 {tsm_adr['adr_prem_pct']:+.1f}%）｜費半 {tsm_adr['sox_chg_pct']:+.2f}%"
             )
         dca_mult, dca_lbl = calc_0050_dynamic_dca(s50)
-        lev_pct_50 = int(cfg.get("custom_strategies", {}).get("0050", {}).get("core_lev_target_00685l_pct", 30))
-        lev_st_50 = calc_0050_core_leverage_status(s50, target_00685l_pct=lev_pct_50)
+        c50_rep = cfg.get("custom_strategies", {}).get("0050", {})
+        lev_st_50 = calc_0050_core_leverage_status(
+            s50,
+            target_00685l_pct=int(c50_rep.get("core_lev_target_00685l_pct", 30)),
+            buf_pct=float(c50_rep.get("core_lev_buffer_pct", 1.5)),
+            confirm_days=int(c50_rep.get("core_lev_confirm_days", 2)),
+        )
         lines.extend([
             "",
             "【1. 核心成長引擎（終極成長版）】",

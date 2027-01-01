@@ -117,9 +117,15 @@ def run_adversarial_audit(cfg):
     st50_orig = fwd_stats(a50, idx_orig_50, 60, 20)
     st50_v4 = fwd_stats(a50, idx_v4_reclaim, 60, 20)
     st50_deep = fwd_stats(a50, idx_deep_50, 120, 20)
-    s50_now = mp.calc_snapshot(r50[-260:])
+    s50_now = mp.calc_snapshot(r50[-500:])
     dca_mult, dca_lbl = mp.calc_0050_dynamic_dca(s50_now)
-    lev_st_50 = mp.calc_0050_core_leverage_status(s50_now, target_00685l_pct=cs["0050"].get("core_lev_target_00685l_pct", 30))
+    c50_cfg = cs["0050"]
+    lev_st_50 = mp.calc_0050_core_leverage_status(
+        s50_now,
+        target_00685l_pct=c50_cfg.get("core_lev_target_00685l_pct", 30),
+        buf_pct=c50_cfg.get("core_lev_buffer_pct", 1.5),
+        confirm_days=c50_cfg.get("core_lev_confirm_days", 2),
+    )
     t2_50 = cs["0050"]["tiers"][0]["price"]
     drift_50 = (c50[-1] / t2_50 - 1.0) * 100.0
     p50_txt, _ = mp.prem_str(twse_nav, "0050", 0.30)
