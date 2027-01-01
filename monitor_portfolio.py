@@ -831,6 +831,19 @@ def count_trading_days_since(entry_date_str, dates=None, current_date_str=None):
     return 0
 
 
+def calc_peak_since_entry(entry_date_str, entry_cost, date_highs, current_price, entry_peak=None):
+    """Compute highest observed price since entry_date_str (inclusive) for deterministic trailing-stop."""
+    peak = max(float(entry_cost), float(current_price))
+    if entry_peak is not None:
+        peak = max(peak, float(entry_peak))
+    if entry_date_str and date_highs:
+        for dt, hi in date_highs:
+            if dt >= entry_date_str and hi is not None and hi > peak:
+                peak = float(hi)
+    dd_from_peak_pct = ((float(current_price) / peak) - 1.0) * 100.0 if peak > 0 else 0.0
+    return peak, dd_from_peak_pct
+
+
 def calc_snapshot(rows, intraday_vol_mult=1.0):
     close = [r["close"] for r in rows]
     adj = [r["adj"] for r in rows]
@@ -882,7 +895,8 @@ def calc_snapshot(rows, intraday_vol_mult=1.0):
 
     return {
         "date": rows[i]["date"],
-        "dates": [r["date"] for r in rows[-60:]],
+        "dates": [r["date"] for r in rows[-120:]],
+        "date_highs": [(r["date"], r["high"]) for r in rows[-120:]],
         "price": close[i],
         "prev_close": prev_close,
         "adj": adj[i],
@@ -1418,7 +1432,7 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
                 "blocked": prem_blocked,
                 "block_reason": f"溢價{p685:+.2f}%>{hard_prem:.1f}%" if prem_blocked else None,
                 "headline": "🛑 00685L 多頭右側買點觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3多頭右側買點（5年勝率72.7%｜預算10萬）！",
-                "detail": f"0050站穩季線拉回({s50['min_bias20_5d']:+.1f}%)＋00685L站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-10%硬停損/25日時間停損｜{prem_note}",
+                "detail": f"0050站穩季線拉回({s50['min_bias20_5d']:+.1f}%)＋00685L站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-10%硬停損／峰回-12%移動停利(PF 1.89)｜{prem_note}",
             })
         elif s50["min_rsi14_5d"] < c685.get("track_b_0050_rsi14", 32.0) and reclaim_ma5:
             alerts.append({
@@ -1427,8 +1441,8 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
                 "code": "00685L",
                 "blocked": prem_blocked,
                 "block_reason": f"溢價{p685:+.2f}%>{hard_prem:.1f}%" if prem_blocked else None,
-                "headline": "🛑 00685L 恐慌反轉觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3恐慌右側反轉買點（PF 2.27｜預算10萬）！",
-                "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-12%硬停損｜{prem_note}",
+                "headline": "🛑 00685L 恐慌反轉觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3恐慌右側反轉買點（預算10萬）！",
+                "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-10%硬停損／峰回-12%移動停利(PF 1.89)｜{prem_note}",
             })
 
         # Secondary trend-quality confirmations (advisory level=3, never compete with primary V3 entry triggers)
@@ -1457,43 +1471,50 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
         entry_cost = c685.get("entry_cost")
         if entry_cost:
             gain_pct = (s685["price"] / float(entry_cost) - 1.0) * 100.0
-            max_hold = int(c685.get("max_hold_trading_days", 25))
+            hard_stop = float(c685.get("hard_stop_loss_pct", -10.0))
+            trail_stop = float(c685.get("trailing_stop_from_peak_pct", -12.0))
+            dead_money_days = int(c685.get("dead_money_stop_days", 25))
+            wave_max_days = int(c685.get("wave_hold_trading_days", 60))
             held_days = count_trading_days_since(c685.get("entry_date"), s685.get("dates"), s685.get("date"))
-            if gain_pct <= c685.get("hard_stop_loss_pct", -10.0):
+            peak_p, dd_from_peak = calc_peak_since_entry(
+                c685.get("entry_date"), entry_cost, s685.get("date_highs"), s685["price"], c685.get("entry_peak")
+            )
+            trail_armed = (held_days >= 5 or c685.get("entry_peak") is not None)
+            if gain_pct <= hard_stop:
                 alerts.append({
                     "level": 5, "key_suffix": "00685L:HARD_STOP", "code": "00685L",
-                    "headline": f"🚨 00685L 觸發硬停損紅線 ({gain_pct:+.1f}% ≤ -10%)！立即離場",
+                    "headline": f"🚨 00685L 觸發硬停損紅線 ({gain_pct:+.1f}% ≤ {hard_stop:.0f}%)！立即離場",
                     "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜嚴守紀律避免2倍槓桿套牢耗損",
                 })
-            elif gain_pct >= c685.get("tp2_gain_min_pct", 25.0) or (s50["bb_up_p"] and s50["price"] >= s50["bb_up_p"]):
+            elif trail_armed and peak_p > float(entry_cost) and dd_from_peak <= trail_stop:
                 alerts.append({
-                    "level": 5, "key_suffix": "00685L:TP2_CLEAR", "code": "00685L",
-                    "headline": f"💰 00685L 停利 2【全數清倉】({gain_pct:+.1f}%)",
-                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜達停利目標或 0050 觸布林上軌({s50['bb_up_p']:.2f})",
+                    "level": 5, "key_suffix": "00685L:TRAILING_STOP", "code": "00685L",
+                    "headline": f"💰 00685L 觸發高點回撤移動停利 ({dd_from_peak:+.1f}% ≤ {trail_stop:.0f}%｜波段 {gain_pct:+.1f}%)！全數出場",
+                    "detail": f"現價 {s685['price']:.2f} vs 進場後高點 {peak_p:.2f}（成本 {entry_cost}｜持有 {held_days} 交易日）｜讓獲利奔跑、守住波段利潤（實證PF 1.89）",
                 })
-            elif c685.get("entry_date") and held_days >= max_hold:
+            elif c685.get("entry_date") and held_days >= wave_max_days:
+                alerts.append({
+                    "level": 5, "key_suffix": "00685L:WAVE_60D_EXIT", "code": "00685L",
+                    "headline": f"💰 00685L 完成 {wave_max_days} 日波段週期（持有 {held_days} 交易日｜報酬 {gain_pct:+.1f}%）！鎖定獲利轉回 0050",
+                    "detail": f"進場日 {c685['entry_date']}、現價 {s685['price']:.2f} vs 成本 {entry_cost}（實證60D波段均賺+14.8% / PF 3.15）",
+                })
+            elif c685.get("entry_date") and held_days >= dead_money_days and gain_pct <= 2.0:
                 alerts.append({
                     "level": 5, "key_suffix": "00685L:TIME_STOP", "code": "00685L",
-                    "headline": f"⏰ 00685L 觸發 {max_hold} 日時間停損紅線（已持有 {held_days} 交易日｜報酬 {gain_pct:+.1f}%）！紀律離場",
-                    "detail": f"進場日 {c685['entry_date']}、現價 {s685['price']:.2f} vs 成本 {entry_cost}｜避免 2 倍槓桿長期橫盤波動耗損",
+                    "headline": f"⏰ 00685L 觸發 {dead_money_days} 日橫盤時間停損（持有 {held_days} 交易日｜報酬 {gain_pct:+.1f}%）！紀律離場",
+                    "detail": f"進場日 {c685['entry_date']}、現價 {s685['price']:.2f} vs 成本 {entry_cost}｜橫盤無利潤時離場避開2倍波動耗損（獲利單則續抱至移動停利）",
                 })
-            elif gain_pct >= c685.get("tp1_gain_pct", 15.0) or (s685["ma20_p"] and s685["price"] >= s685["ma20_p"]):
-                alerts.append({
-                    "level": 5, "key_suffix": "00685L:TP1_HALF", "code": "00685L",
-                    "headline": f"💰 00685L 停利 1【賣 50% 轉入 0050】({gain_pct:+.1f}%)",
-                    "detail": f"現價 {s685['price']:.2f}（MA20={s685['ma20_p']:.2f}）",
-                })
-            elif ew685 is not None and ew685_p is not None and ew685 < 0.0 and ew685_p >= 0.0:
+            elif ew685 is not None and ew685_p is not None and ew685 < 0.0 and ew685_p >= 0.0 and held_days >= 10:
                 alerts.append({
                     "level": 4, "key_suffix": "00685L:EWMAC_BEAR", "code": "00685L",
-                    "headline": f"🔴 00685L Carver多週期EWMAC翻負 ({ew685:+.1f}｜報酬 {gain_pct:+.1f}%)，建議減碼／嚴守停損",
-                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜{trend_note}，多週期趨勢共振轉弱",
+                    "headline": f"🔴 00685L Carver多週期EWMAC翻負 ({ew685:+.1f}｜報酬 {gain_pct:+.1f}%)，建議減碼／嚴守移動停利",
+                    "detail": f"現價 {s685['price']:.2f} vs 高點 {peak_p:.2f}（成本 {entry_cost}）｜{trend_note}，多週期趨勢共振轉弱",
                 })
             elif sc685 is not None and r2_685 is not None and sc685 < 0.0 and r2_685 >= r2_min:
                 alerts.append({
                     "level": 4, "key_suffix": "00685L:SLOPE_R2_EXIT", "code": "00685L",
                     "headline": f"🔴 00685L 20日斜率×R² 趨勢轉空 ({gain_pct:+.1f}%)，留意減碼／停損",
-                    "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜{trend_note}，避免槓桿趨勢下殺擴大回撤",
+                    "detail": f"現價 {s685['price']:.2f} vs 高點 {peak_p:.2f}（成本 {entry_cost}）｜{trend_note}，避免槓桿趨勢下殺擴大回撤",
                 })
 
     # 5. Zero-latency TWSE ETF deep-discount bargain scanner (reuses all_etf.txt)

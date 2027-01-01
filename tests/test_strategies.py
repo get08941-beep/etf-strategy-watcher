@@ -146,10 +146,12 @@ def make_snap(
     hi_52w=105.0,
     date="2026-12-31",
     dates=None,
+    date_highs=None,
 ):
     return {
         "date": date,
         "dates": dates or [date],
+        "date_highs": date_highs if date_highs is not None else [(d, price) for d in (dates or [date])],
         "price": price,
         "prev_close": prev_close,
         "adj": price,
@@ -559,6 +561,46 @@ class TestStrategyInvariants(unittest.TestCase):
         self.assertTrue(any(":NHI_CAPPED" in a["key_suffix"] and a.get("blocked") for a in alerts))
         self.assertFalse(any("DEEP_DISCOUNT" in a["key_suffix"] for a in alerts))
         self.assertFalse(any("WEEKLY_DCA_" in a["key_suffix"] for a in alerts))
+
+    def test_00685l_trailing_stop_lets_winners_run_and_exits_on_12pct_peak_drop(self):
+        """00685L upgraded exit: winners are NOT cut prematurely at MA20/BB_UP/25d,
+        exit cleanly on -12% pullback from post-entry peak, and complete at 60 trading days.
+        """
+        cfg = make_synthetic_cfg()
+        cfg["custom_strategies"]["00685L"]["entry_cost"] = 80.0
+        cfg["custom_strategies"]["00685L"]["entry_date"] = "2026-10-01"
+        cfg["custom_strategies"]["00685L"]["trailing_stop_from_peak_pct"] = -12.0
+        cfg["custom_strategies"]["00685L"]["dead_money_stop_days"] = 25
+        cfg["custom_strategies"]["00685L"]["wave_hold_trading_days"] = 60
+
+        dates_26 = [f"2026-10-{d:02d}" for d in range(2, 28)]
+        # Peak reached 110.0, now at 100.0 (+25% gain, -9.1% from peak, above MA20 & 0050 above BB_UP) -> MUST stay in!
+        dh_hold = [(d, 110.0 if i == 20 else 95.0) for i, d in enumerate(dates_26)]
+        snaps_hold = {
+            "0050": make_snap(price=120.0, bb_up_p=115.0),
+            "00685L": make_snap(price=100.0, ma20_p=90.0, date=dates_26[-1], dates=dates_26, date_highs=dh_hold),
+        }
+        alerts_hold = mp.evaluate_custom_tw_strategies(cfg, snaps_hold, {}, total_twd=1_000_000, is_friday=False)
+        self.assertFalse(any(k in a["key_suffix"] for a in alerts_hold for k in ("TRAILING_STOP", "TIME_STOP", "TP1_", "TP2_")))
+
+        # Pullback to 96.0 (-12.7% from 110.0 peak, still +20% profit) -> triggers TRAILING_STOP at level=5 (never macro-blocked!)
+        snaps_trail = {
+            "0050": make_snap(price=110.0, bb_up_p=115.0),
+            "00685L": make_snap(price=96.0, ma20_p=90.0, date=dates_26[-1], dates=dates_26, date_highs=dh_hold),
+        }
+        alerts_trail = mp.evaluate_custom_tw_strategies(cfg, snaps_trail, {}, total_twd=1_000_000, is_friday=False)
+        gated_trail = mp.apply_macro_gates(alerts_trail, daa_canary={"bad": 2}, vix_term={"panic_brake": True, "ratio": 1.15})
+        self.assertTrue(any(a["key_suffix"] == "00685L:TRAILING_STOP" and a["level"] == 5 and not a.get("blocked") for a in gated_trail))
+
+        # 60 trading days elapsed while still trending -> triggers WAVE_60D_EXIT
+        dates_60 = [f"2026-10-{d:02d}" for d in range(2, 32)] + [f"2026-11-{d:02d}" for d in range(1, 31)]
+        dh_60 = [(d, 102.0) for d in dates_60]
+        snaps_60 = {
+            "0050": make_snap(price=110.0, bb_up_p=115.0),
+            "00685L": make_snap(price=100.0, ma20_p=95.0, date=dates_60[-1], dates=dates_60, date_highs=dh_60),
+        }
+        alerts_60 = mp.evaluate_custom_tw_strategies(cfg, snaps_60, {}, total_twd=1_000_000, is_friday=False)
+        self.assertTrue(any(a["key_suffix"] == "00685L:WAVE_60D_EXIT" and a["level"] == 5 for a in alerts_60))
 
     def test_zero_leak_public_repo_hygiene(self):
         """Ensure public repo never tracks portfolio.json or embeds hardcoded ntfy topics or API keys."""
