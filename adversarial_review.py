@@ -117,14 +117,17 @@ def run_adversarial_audit(cfg):
     st50_orig = fwd_stats(a50, idx_orig_50, 60, 20)
     st50_v4 = fwd_stats(a50, idx_v4_reclaim, 60, 20)
     st50_deep = fwd_stats(a50, idx_deep_50, 120, 20)
+    s50_now = mp.calc_snapshot(r50[-260:])
+    dca_mult, dca_lbl = mp.calc_0050_dynamic_dca(s50_now)
+    lev_st_50 = mp.calc_0050_core_leverage_status(s50_now, target_00685l_pct=cs["0050"].get("core_lev_target_00685l_pct", 30))
     t2_50 = cs["0050"]["tiers"][0]["price"]
     drift_50 = (c50[-1] / t2_50 - 1.0) * 100.0
     p50_txt, _ = mp.prem_str(twse_nav, "0050", 0.30)
     reg50_lbl = "年線下修正" if in_bear_50 else "年線上多頭"
     verdict_50 = (
-        f"✅ 0050 V4實證完勝（右側站回MA5 60D勝率 {st50_v4['win']:.0f}%/MDD{st50_v4['mdd']:.1f}% vs 原2x量 {st50_orig['win']:.0f}%；深跌-6% 120D勝率 {st50_deep['win']:.0f}%）｜現價 {c50[-1]:.2f} ({reg50_lbl}, {p50_txt}) 距{t2_50} {drift_50:+.1f}%"
+        f"✅ 0050 終極成長版（動態週扣【{dca_mult}x】{dca_lbl}｜70/30開關:{lev_st_50['label']}；V4站回MA5 60D勝率 {st50_v4['win']:.0f}% vs 原2x量 {st50_orig['win']:.0f}%）｜現價 {c50[-1]:.2f} (距52W高{s50_now['dd_52w_pct']:+.1f}%, {reg50_lbl}, {p50_txt})"
         if drift_50 <= 15.0
-        else f"⚠️ 0050 靜態低接價 {t2_50} 偏離現價 {drift_50:+.1f}%（>15%），建議隨均線動態重估"
+        else f"⚠️ 0050 靜態低接價 {t2_50} 偏離現價 {drift_50:+.1f}%（>15%），建議以動態週扣【{dca_mult}x】與52W高點回撤階梯為主"
     )
 
     # 2. VOO Audit

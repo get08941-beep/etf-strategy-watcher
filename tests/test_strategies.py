@@ -120,20 +120,26 @@ def make_synthetic_cfg():
 def make_snap(
     price=100.0,
     prev_close=100.0,
+    prev_adj=None,
     ma5_p=100.0,
     ma5_p_prev=100.0,
     ma20_p=100.0,
+    ma20_p_prev=None,
     ma60=95.0,
     ma200=90.0,
+    ma200_prev=None,
     bb_up_p=115.0,
     bias20_pct=0.0,
     min_bias20_5d=0.0,
+    rsi2=50.0,
     rsi14=50.0,
+    rsi14_prev=None,
     min_rsi14_5d=50.0,
     min_rsi14_10d=50.0,
     min_rsi14_15d=50.0,
     vol_ratio=1.0,
     dd_52w_pct=-2.0,
+    prev_dd_52w_pct=None,
     dd_60d_pct=-2.0,
     dd_120d_pct=-2.0,
     hi_52w=105.0,
@@ -146,6 +152,7 @@ def make_snap(
         "price": price,
         "prev_close": prev_close,
         "adj": price,
+        "prev_adj": prev_close if prev_adj is None else prev_adj,
         "high": price,
         "low": price,
         "prev_low": prev_close,
@@ -159,6 +166,7 @@ def make_snap(
         "ma5_p": ma5_p,
         "ma5_p_prev": ma5_p_prev,
         "ma20_p": ma20_p,
+        "ma20_p_prev": ma20_p if ma20_p_prev is None else ma20_p_prev,
         "bb_up_p": bb_up_p,
         "bb_lo_p": 85.0,
         "bias20_pct": bias20_pct,
@@ -168,18 +176,20 @@ def make_snap(
         "hi_60d": hi_52w,
         "lo_20d": 90.0,
         "dd_52w_pct": dd_52w_pct,
+        "prev_dd_52w_pct": dd_52w_pct if prev_dd_52w_pct is None else prev_dd_52w_pct,
         "dd_120d_pct": dd_120d_pct,
         "dd_60d_pct": dd_60d_pct,
         "ma10": ma5_p,
         "ma20": ma20_p,
         "ma60": ma60,
         "ma200": ma200,
+        "ma200_prev": ma200 if ma200_prev is None else ma200_prev,
         "above_ma200": price > ma200,
         "ma20_prev": ma20_p,
         "ma60_prev": ma60,
-        "rsi2": 50.0,
+        "rsi2": rsi2,
         "rsi14": rsi14,
-        "rsi14_prev": rsi14,
+        "rsi14_prev": rsi14 if rsi14_prev is None else rsi14_prev,
         "min_rsi14_5d": min_rsi14_5d,
         "min_rsi14_10d": min_rsi14_10d,
         "min_rsi14_15d": min_rsi14_15d,
@@ -249,8 +259,8 @@ class TestStrategyInvariants(unittest.TestCase):
         """Bug 3 regression: 0050/00713 hitting target price with premium > +0.30% must be blocked."""
         cfg = make_synthetic_cfg()
         snaps = {
-            "0050": make_snap(price=89.5),
-            "00713": make_snap(price=47.5, rsi14=29.0),
+            "0050": make_snap(price=89.5, prev_close=89.5),
+            "00713": make_snap(price=47.5, prev_close=47.5, rsi14=29.0),
         }
         # Overpriced premium (+0.55%) -> blocked
         nav_high = {
@@ -394,6 +404,87 @@ class TestStrategyInvariants(unittest.TestCase):
         ]
         cut = mp.truncate_rows_to_date(rows, "2026-12-31")
         self.assertEqual([r["date"] for r in cut], ["2026-12-29", "2026-12-30", "2026-12-31"])
+
+    def test_0050_dynamic_weekly_dca_multiplier_1x_2x_3x(self):
+        """Option 2 Pillar 1: 0050 dynamic weekly DCA scales 1x / 2x (<MA20) / 3x (<MA60) and emits Monday reminder."""
+        self.assertEqual(mp.calc_0050_dynamic_dca(make_snap(price=102.0, ma20_p=100.0, ma60=95.0))[0], 1)
+        self.assertEqual(mp.calc_0050_dynamic_dca(make_snap(price=98.0, ma20_p=100.0, ma60=95.0))[0], 2)
+        self.assertEqual(mp.calc_0050_dynamic_dca(make_snap(price=92.0, ma20_p=96.0, ma60=98.0))[0], 3)
+
+        cfg = make_synthetic_cfg()
+        snaps = {"0050": make_snap(price=92.0, ma20_p=96.0, ma60=98.0)}
+        mon_alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, {}, total_twd=1_000_000, is_friday=False, weekday=0)
+        tue_alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, {}, total_twd=1_000_000, is_friday=False, weekday=1)
+        self.assertTrue(any(a["key_suffix"] == "0050:WEEKLY_DCA_3X" for a in mon_alerts))
+        self.assertFalse(any("WEEKLY_DCA_" in a["key_suffix"] for a in tue_alerts))
+
+    def test_0050_aggressive_high_frequency_signals_and_zero_spam_dd52w(self):
+        """Option 2 Pillar 2: verify MA200+RSI2<10, right-side MA20+RSI14>=50 flip, and fresh-cross-only DD52W."""
+        cfg = make_synthetic_cfg()
+        # 2a) Bull sharp pullback: above MA200 + RSI2 < 10
+        snaps_rsi2 = {"0050": make_snap(price=101.0, ma200=95.0, rsi2=6.5)}
+        alerts_rsi2 = mp.evaluate_custom_tw_strategies(cfg, snaps_rsi2, {}, total_twd=1_000_000, is_friday=False)
+        buy_rsi2, _ = mp.classify_alerts(alerts_rsi2)
+        self.assertTrue(any(a["key_suffix"] == "0050:AGG_BULL_RSI2" for a in buy_rsi2))
+
+        # 2b) Right-side MA20 + RSI14>=50 flip (fires on transition, does NOT repeat next day)
+        snaps_flip = {"0050": make_snap(price=96.0, prev_close=95.5, ma20_p=95.0, ma20_p_prev=95.0, rsi14=51.0, rsi14_prev=48.4)}
+        alerts_flip = mp.evaluate_custom_tw_strategies(cfg, snaps_flip, {}, total_twd=1_000_000, is_friday=False)
+        self.assertTrue(any(a["key_suffix"] == "0050:AGG_RECLAIM_MA20" for a in alerts_flip))
+
+        snaps_stay = {"0050": make_snap(price=96.5, prev_close=96.0, ma20_p=95.0, ma20_p_prev=95.0, rsi14=52.0, rsi14_prev=51.0)}
+        alerts_stay = mp.evaluate_custom_tw_strategies(cfg, snaps_stay, {}, total_twd=1_000_000, is_friday=False)
+        self.assertFalse(any(a["key_suffix"] == "0050:AGG_RECLAIM_MA20" for a in alerts_stay))
+
+        # 2c) Dynamic 52W-high drawdown: fires on -7.5% -> -8.3% cross, does NOT spam when staying at -8.5%
+        snaps_dd_cross = {"0050": make_snap(price=95.0, dd_52w_pct=-8.3, prev_dd_52w_pct=-7.5)}
+        alerts_dd_cross = mp.evaluate_custom_tw_strategies(cfg, snaps_dd_cross, {}, total_twd=1_000_000, is_friday=False)
+        self.assertTrue(any(a["key_suffix"] == "0050:DD52W_8" for a in alerts_dd_cross))
+
+        snaps_dd_flat = {"0050": make_snap(price=94.8, dd_52w_pct=-8.5, prev_dd_52w_pct=-8.3)}
+        alerts_dd_flat = mp.evaluate_custom_tw_strategies(cfg, snaps_dd_flat, {}, total_twd=1_000_000, is_friday=False)
+        self.assertFalse(any("0050:DD52W_" in a["key_suffix"] for a in alerts_dd_flat))
+
+    def test_0050_core_leverage_ma200_switch_on_off_and_gates(self):
+        """Option 2 Pillar 3: MA200 70/30 switch fires on crossings, respects 00685L premium & Macro Gate on ON,
+        and NEVER blocks protective OFF switch.
+        """
+        cfg = make_synthetic_cfg()
+        # Cross ABOVE MA200 -> ON
+        snaps_on = {"0050": make_snap(price=101.0, prev_close=99.0, prev_adj=99.0, ma200=100.0, ma200_prev=100.0)}
+        alerts_on = mp.evaluate_custom_tw_strategies(cfg, snaps_on, {}, total_twd=1_000_000, is_friday=False)
+        buy_on, _ = mp.classify_alerts(alerts_on)
+        self.assertTrue(any(a["key_suffix"] == "0050:CORE_LEV_ON" for a in buy_on))
+
+        # Same ON cross when 00685L premium is +1.05% -> blocked
+        nav_prem = {"00685L": {"market_price": 82.0, "est_nav": 81.1, "premium_pct": 1.05}}
+        alerts_on_prem = mp.evaluate_custom_tw_strategies(cfg, snaps_on, nav_prem, total_twd=1_000_000, is_friday=False)
+        self.assertTrue(any(a["key_suffix"] == "0050:CORE_LEV_ON:PREM_BLOCKED" and a.get("blocked") for a in alerts_on_prem))
+
+        # Same ON cross when DAA is red (2/2) -> hard-blocked by Macro Gate
+        gated_on = mp.apply_macro_gates(alerts_on, daa_canary={"bad": 2, "lamp": "🔴"})
+        buy_gated_on, _ = mp.classify_alerts(gated_on)
+        self.assertFalse(any("CORE_LEV_ON" in a["key_suffix"] for a in buy_gated_on))
+
+        # Cross BELOW MA200 -> protective OFF switch NEVER blocked even under DAA red + VIX panic
+        snaps_off = {"0050": make_snap(price=99.0, prev_close=101.0, prev_adj=101.0, ma200=100.0, ma200_prev=100.0)}
+        alerts_off = mp.evaluate_custom_tw_strategies(cfg, snaps_off, {}, total_twd=1_000_000, is_friday=False)
+        gated_off = mp.apply_macro_gates(alerts_off, daa_canary={"bad": 2}, vix_term={"panic_brake": True, "ratio": 1.10})
+        self.assertTrue(any(a["key_suffix"] == "0050:CORE_LEV_OFF" and not a.get("blocked") and a["level"] == 5 for a in gated_off))
+
+    def test_0050_reclaim_ma20_allowed_on_daa_red_but_blocked_on_vix_panic(self):
+        """Spot 0050 right-side MA20 reclaim stays actionable with split note under DAA red alone,
+        but gets downgraded under active VIX/VIX3M panic inversion (>= 1.05).
+        """
+        raw = [{"level": 5, "key_suffix": "0050:AGG_RECLAIM_MA20", "code": "0050", "headline": "reclaim", "detail": "d"}]
+        gated_daa_only = mp.apply_macro_gates(raw, daa_canary={"bad": 2}, vix_term={"panic_brake": False, "ratio": 0.90})
+        buy_daa, _ = mp.classify_alerts(gated_daa_only)
+        self.assertEqual(len(buy_daa), 1)
+        self.assertIn("DAA紅燈", buy_daa[0]["detail"])
+
+        gated_vix = mp.apply_macro_gates(raw, daa_canary={"bad": 2}, vix_term={"panic_brake": True, "ratio": 1.12})
+        buy_vix, _ = mp.classify_alerts(gated_vix)
+        self.assertEqual(buy_vix, [])
 
     def test_zero_leak_public_repo_hygiene(self):
         """Ensure public repo never tracks portfolio.json or embeds hardcoded ntfy topics or API keys."""
