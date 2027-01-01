@@ -247,6 +247,12 @@ def run_adversarial_audit(cfg):
     if macro_badges:
         header_macro += "\n🧭 宏觀風控：" + "｜".join(macro_badges)
 
+    nhi713 = mp.get_nhi_lot_status(cfg, "00713", cs.get("00713"))
+    nhi878 = mp.get_nhi_lot_status(cfg, "00878", cs.get("00878"))
+    m713, _ = mp.calc_0050_dynamic_dca(s713)
+    m878, _ = mp.calc_0050_dynamic_dca(s878)
+    nhi713_s = "🛑滿上限停買" if nhi713["capped"] else f"尚可買{nhi713['rem_lots']:g}張"
+    nhi878_s = "🛑滿上限停買" if nhi878["capped"] else f"尚可買{nhi878['rem_lots']:g}張"
     title = f"⚔️ 23:00 量化對抗式審查(V4)｜{len(red_flags)}項紅隊提醒"
     lines = [
         header_macro,
@@ -256,7 +262,7 @@ def run_adversarial_audit(cfg):
         f"2. {verdict_voo}",
         f"3. {verdict_685}",
         f"4. {verdict_gld}",
-        f"5. 00713 {s713['price']:.2f}({'站穩年線' if s713.get('above_ma200') else '年線下'}, RSI={s713['rsi14']:.0f} vs {t713})｜00878 {s878['price']:.2f}({'站穩年線' if s878.get('above_ma200') else '年線下'}, RSI={s878['rsi14']:.0f} vs {t878})→達價+RSI<32雙確認(60D勝率78%)",
+        f"5. 00713 {s713['price']:.2f}(距52W高{s713['dd_52w_pct']:+.1f}%, {m713}x, {nhi713_s}, 目標{t713})｜00878 {s878['price']:.2f}(距52W高{s878['dd_52w_pct']:+.1f}%, {m878}x, {nhi878_s}, 目標{t878})→回撤-5/-8/-10%＋RSI<32(1Y勝率100%)",
         f"6. {bond_verdict}",
         f"7. {fx_verdict}",
         "",

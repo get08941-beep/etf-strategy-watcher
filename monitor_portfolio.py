@@ -975,6 +975,23 @@ def holding_units(cfg, code):
     return sum(float(h["units"]) for h in cfg.get("holdings", []) if h["code"] == code)
 
 
+def get_nhi_lot_status(cfg, code, spec=None):
+    """Compute held lots vs NHI 2.11% safe max lots (uses conservative max of holdings and spec.held_lots)."""
+    spec = spec or cfg.get("custom_strategies", {}).get(code, {})
+    max_lots = float(spec.get("nhi_safe_max_lots", 0) or 0)
+    held_from_holdings = holding_units(cfg, code) / 1000.0
+    held_from_spec = float(spec.get("held_lots", 0) or 0)
+    held_lots = max(held_from_holdings, held_from_spec)
+    rem_lots = max(0.0, max_lots - held_lots) if max_lots > 0 else 0.0
+    capped = bool(max_lots > 0 and held_lots >= max_lots)
+    return {
+        "held_lots": held_lots,
+        "max_lots": max_lots,
+        "rem_lots": rem_lots,
+        "capped": capped,
+    }
+
+
 def _build_tw_buy_alert(code, p_val, max_abs, level, key_suffix, headline, detail):
     """Build a TW ETF buy alert with a hard premium gate (never fire urgent buy above +max_abs%)."""
     if max_abs is not None and p_val is not None:
@@ -1266,34 +1283,80 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
                     "detail": f"0050 現價 {s50['price']:.2f} < 關機線({off_px_s})｜關閉槓桿避開空頭 2 倍波動耗損",
                 })
 
-    # 2. High-dividend target ETFs (00713, 00878)
+    # 2. High-dividend target ETFs (00713, 00878) — Static targets + Dynamic 52W-high drawdown (-5/-8/-10%) + NHI 2.11% auto-cap guardrail
     for div_code in ("00713", "00878"):
         if div_code not in cs or div_code not in snaps:
             continue
         sd, cd = snaps[div_code], cs[div_code]
         max_pd = cd.get("max_abs_premium_pct", 0.30)
         pd_txt, pd_val = prem_str(twse_nav, div_code, max_pd)
+        nhi = get_nhi_lot_status(cfg, div_code, cd)
+        dca_m, dca_lbl = calc_0050_dynamic_dca(sd)
+        rem_lots = nhi["rem_lots"]
+        nhi_note = f"免二代健保尚有 {rem_lots:g} 張空間" if nhi["max_lots"] > 0 else ""
+
+        def _append_div_buy(level, key_suffix, headline, detail):
+            if nhi["capped"]:
+                alerts.append({
+                    "level": 3,
+                    "key_suffix": f"{key_suffix}:NHI_CAPPED",
+                    "code": div_code,
+                    "blocked": True,
+                    "block_reason": f"已達免二代健保上限({nhi['held_lots']:g}/{nhi['max_lots']:g}張)",
+                    "headline": f"🛑 {div_code} 達買點但已達免二代健保上限 ({nhi['held_lots']:g}/{nhi['max_lots']:g} 張) 自動停買！",
+                    "detail": f"原訊號：{headline}｜新資金與股息改導流 0050（免補充保費紀律）",
+                })
+                return
+            alerts.append(_build_tw_buy_alert(div_code, pd_val, max_pd, level, key_suffix, headline, detail))
+
         for tp in sorted(cd.get("target_prices", []), key=lambda x: x["price"]):
             if sd["price"] <= tp["price"]:
                 rsi_ok = sd["rsi14"] is not None and sd["rsi14"] < cd.get("confirm_rsi14", 32.0)
-                rsi_bonus = f"＋✅RSI14={sd['rsi14']:.1f}<32雙確認(60D勝率77.8%)" if rsi_ok else f"（RSI14={sd['rsi14']:.1f}，建議小批分進）"
-                rem_lots = cd.get("nhi_safe_max_lots", 0) - cd.get("held_lots", 0)
-                alerts.append(_build_tw_buy_alert(
-                    div_code, pd_val, max_pd, 5 if rsi_ok else 4, f"{div_code}:TGT_{tp['price']}",
+                rsi_bonus = f"＋✅RSI14={sd['rsi14']:.1f}<32雙確認(1Y勝率94%~100%)" if rsi_ok else f"（RSI14={sd['rsi14']:.1f}，建議小批分進）"
+                _append_div_buy(
+                    5 if rsi_ok else 4,
+                    f"{div_code}:TGT_{tp['price']}",
                     f"🔥 {div_code} 到價觸發【{tp['label']}】≤ {tp['price']}",
-                    f"現價 {sd['price']:.2f}（{pd_txt}）｜免二代健保尚有 {rem_lots} 張空間 {rsi_bonus}",
-                ))
+                    f"現價 {sd['price']:.2f}（{pd_txt}）｜{nhi_note} {rsi_bonus}".strip(),
+                )
                 break
         else:
-            if cd.get("target_prices"):
+            if not nhi["capped"] and cd.get("target_prices"):
                 t1 = cd["target_prices"][0]["price"]
                 dist = (sd["price"] / t1 - 1.0) * 100.0
                 if 0 < dist <= 1.5:
                     alerts.append({
                         "level": 3, "key_suffix": f"{div_code}:NEAR_T1", "code": div_code,
                         "headline": f"👀 {div_code} 接近左側目標價 {t1}（差 {dist:.2f}%）",
-                        "detail": f"現價 {sd['price']:.2f}（{pd_txt}）｜RSI14={sd['rsi14']:.1f}",
+                        "detail": f"現價 {sd['price']:.2f}（{pd_txt}）｜RSI14={sd['rsi14']:.1f}｜{nhi_note}",
                     })
+
+        # Dynamic 52W-high drawdown ladder (-5% / -8% / -10%) — fires ONLY on fresh downward cross (1Y win 94%~100%)
+        if cd.get("dd52w_enabled", True):
+            dd_tiers = sorted(float(x) for x in cd.get("dd52w_tiers", [-5.0, -8.0, -10.0]))
+            dd_now = sd["dd_52w_pct"]
+            dd_prev = sd.get("prev_dd_52w_pct", dd_now)
+            for th in dd_tiers:
+                if dd_now <= th and dd_prev > th:
+                    rsi_ok = sd["rsi14"] is not None and sd["rsi14"] < cd.get("confirm_rsi14", 32.0)
+                    _append_div_buy(
+                        5 if (th <= -8.0 or rsi_ok) else 4,
+                        f"{div_code}:DD52W_{int(abs(th))}",
+                        f"🔥 {div_code} 跌破 52 週高點回撤 {th:.0f}% 動態加碼線（1Y勝率100%）！",
+                        f"現價 {sd['price']:.2f}（52W高 {sd['hi_52w']:.2f}、回撤 {dd_now:+.2f}%｜{pd_txt}）｜{nhi_note}｜自動適應季配除息",
+                    )
+                    break
+
+        # Monday dynamic DCA multiplier reminder (only when below MA20/MA60 & still below NHI cap)
+        dca_wd = int(cd.get("weekly_dca_weekday", 0))
+        if weekday is not None and weekday == dca_wd and (not nhi["capped"]) and dca_m >= 2:
+            alerts.append({
+                "level": 3,
+                "key_suffix": f"{div_code}:WEEKLY_DCA_{dca_m}X",
+                "code": div_code,
+                "headline": f"📅 {div_code} 本週動態倍率：【{dca_m}x】{dca_lbl}（{nhi_note}）",
+                "detail": f"現價 {sd['price']:.2f}（距52W高 {sd['dd_52w_pct']:+.1f}%｜{pd_txt}）｜在免健保張數內分批佈局，領息導流 0050",
+            })
 
     # 3. Satellite active income ETF (00406A)
     if "00406A" in cs and "00406A" in snaps:
@@ -1441,6 +1504,7 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday, we
         code for code, spec in cs.items()
         if str(spec.get("yf_symbol", "")).endswith((".TW", ".TWO"))
         and (spec.get("tiers") or spec.get("target_prices"))
+        and not get_nhi_lot_status(cfg, code, spec)["capped"]
     ]
     deep_disc_th = float(cfg.get("twse_deep_discount_pct", -0.50))
     for code in buy_eligible_tw:
@@ -1685,7 +1749,8 @@ MACRO_HARD_BLOCK_PREFIXES = (
 MACRO_GUARD_PATTERNS = (
     "0050:TIER_", "0050:DEEP_FLOOR_VOL", "0050:FLOOR_RSI", "0050:V4_FLOOR_RECLAIM_MA5",
     "0050:AGG_BULL_RSI2", "0050:DD52W_",
-    "00713:TGT_", "00878:TGT_", ":DEEP_DISCOUNT", "VOO:DD15", "GLDM:V3_UPTREND_DIP",
+    "00713:TGT_", "00713:DD52W_", "00878:TGT_", "00878:DD52W_",
+    ":DEEP_DISCOUNT", "VOO:DD15", "GLDM:V3_UPTREND_DIP",
 )
 MACRO_VIX_ONLY_GUARD_PATTERNS = (
     "0050:AGG_RECLAIM_MA20",
@@ -1762,6 +1827,7 @@ def classify_alerts(actionable):
         and ":PREM_BLOCKED" not in a.get("key_suffix", "")
         and ":MACRO_BLOCKED" not in a.get("key_suffix", "")
         and ":MACRO_GUARD" not in a.get("key_suffix", "")
+        and ":NHI_CAPPED" not in a.get("key_suffix", "")
         and a.get("level", 0) >= 4
         and any(k in a.get("key_suffix", "") for k in BUY_KEY_PATTERNS)
     ]
@@ -2119,6 +2185,12 @@ def main():
             buf_pct=float(c50_rep.get("core_lev_buffer_pct", 1.5)),
             confirm_days=int(c50_rep.get("core_lev_confirm_days", 2)),
         )
+        m713, l713 = calc_0050_dynamic_dca(s713)
+        m878, l878 = calc_0050_dynamic_dca(s878)
+        nhi713 = get_nhi_lot_status(cfg, "00713")
+        nhi878 = get_nhi_lot_status(cfg, "00878")
+        n713_s = "🛑滿上限停買" if nhi713["capped"] else f"免健保尚餘{nhi713['rem_lots']:g}張"
+        n878_s = "🛑滿上限停買" if nhi878["capped"] else f"免健保尚餘{nhi878['rem_lots']:g}張"
         lines.extend([
             "",
             "【1. 核心成長引擎（終極成長版）】",
@@ -2127,8 +2199,8 @@ def main():
             f"• VOO ${svoo['price']:.2f}｜距52週高 {svoo['dd_52w_pct']:+.2f}%（-15%打35% ${svoo['hi_52w']*0.85:.1f} / -20%打65% ${svoo['hi_52w']*0.80:.1f}）",
             "",
             "【2. 高息與衛星領息】",
-            f"• 00713 {s713['price']:.2f} ({p713_t})｜目標 {t713}",
-            f"• 00878 {s878['price']:.2f} ({p878_t})｜目標 {t878}",
+            f"• 00713 {s713['price']:.2f} ({p713_t})｜距52W高 {s713['dd_52w_pct']:+.1f}%｜【{m713}x】{l713}｜{n713_s}｜目標 {t713}",
+            f"• 00878 {s878['price']:.2f} ({p878_t})｜距52W高 {s878['dd_52w_pct']:+.1f}%｜【{m878}x】{l878}｜{n878_s}｜目標 {t878}",
             f"• 00406A {s406['price']:.2f} ({p406_t})｜佔總資產 {pct_406:.2f}%（上限3-5%）",
             "",
             "【3. 正2波段與防禦避險】",

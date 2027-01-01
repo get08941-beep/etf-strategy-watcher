@@ -512,6 +512,54 @@ class TestStrategyInvariants(unittest.TestCase):
         buy_vix, _ = mp.classify_alerts(gated_vix)
         self.assertEqual(buy_vix, [])
 
+    def test_00713_00878_dynamic_dd52w_and_monday_dca(self):
+        """00713/00878 fresh-cross DD52W (-5/-8/-10%) fires without spam and respects Macro Gate."""
+        cfg = make_synthetic_cfg()
+        snaps = {
+            "00713": make_snap(price=52.0, prev_close=53.0, ma20_p=55.0, ma60=57.0, dd_52w_pct=-8.4, prev_dd_52w_pct=-7.2),
+            "00878": make_snap(price=21.0, prev_close=21.5, ma20_p=22.0, ma60=23.0, dd_52w_pct=-10.2, prev_dd_52w_pct=-9.5),
+        }
+        alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, {}, total_twd=1_000_000, is_friday=False, weekday=0)
+        keys = {a["key_suffix"] for a in alerts}
+        self.assertIn("00713:DD52W_8", keys)
+        self.assertIn("00878:DD52W_10", keys)
+        self.assertIn("00713:WEEKLY_DCA_3X", keys)
+        self.assertIn("00878:WEEKLY_DCA_3X", keys)
+
+        # Staying below -8% / -10% next day must NOT spam DD52W again
+        snaps_flat = {
+            "00713": make_snap(price=51.8, prev_close=52.0, ma20_p=55.0, ma60=57.0, dd_52w_pct=-8.6, prev_dd_52w_pct=-8.4),
+            "00878": make_snap(price=20.9, prev_close=21.0, ma20_p=22.0, ma60=23.0, dd_52w_pct=-10.5, prev_dd_52w_pct=-10.2),
+        }
+        alerts_flat = mp.evaluate_custom_tw_strategies(cfg, snaps_flat, {}, total_twd=1_000_000, is_friday=False, weekday=1)
+        self.assertFalse(any("DD52W_" in a["key_suffix"] for a in alerts_flat))
+
+        # Macro Gate must guard 00713/00878 DD52W buys when DAA red or VIX panic active
+        gated = mp.apply_macro_gates(alerts, daa_canary={"bad": 2}, vix_term={"panic_brake": True, "ratio": 1.09})
+        buy_gated, _ = mp.classify_alerts(gated)
+        self.assertEqual(buy_gated, [])
+
+    def test_00713_00878_nhi_cap_blocks_all_buys_and_deep_discount(self):
+        """When 00713/00878 hits NHI 2.11% safe-lot cap, ALL target/DD52W/deep-discount buys MUST be blocked."""
+        cfg = make_synthetic_cfg()
+        cfg["custom_strategies"]["00713"]["held_lots"] = 10  # == nhi_safe_max_lots (10)
+        cfg["custom_strategies"]["00878"]["held_lots"] = 20  # == nhi_safe_max_lots (20)
+        snaps = {
+            "00713": make_snap(price=44.0, prev_close=46.0, ma20_p=50.0, ma60=52.0, rsi14=28.0, dd_52w_pct=-10.5, prev_dd_52w_pct=-9.0),
+            "00878": make_snap(price=17.5, prev_close=18.2, ma20_p=20.0, ma60=21.0, rsi14=29.0, dd_52w_pct=-8.5, prev_dd_52w_pct=-7.0),
+        }
+        twse_nav = {
+            "00713": {"market_price": 44.0, "est_nav": 44.5, "premium_pct": -1.12},
+            "00878": {"market_price": 17.5, "est_nav": 17.8, "premium_pct": -1.69},
+        }
+        alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd=1_000_000, is_friday=False, weekday=0)
+        buy_hits, max_prio = mp.classify_alerts(alerts)
+        self.assertEqual(buy_hits, [])
+        self.assertLess(max_prio, 5)
+        self.assertTrue(any(":NHI_CAPPED" in a["key_suffix"] and a.get("blocked") for a in alerts))
+        self.assertFalse(any("DEEP_DISCOUNT" in a["key_suffix"] for a in alerts))
+        self.assertFalse(any("WEEKLY_DCA_" in a["key_suffix"] for a in alerts))
+
     def test_zero_leak_public_repo_hygiene(self):
         """Ensure public repo never tracks portfolio.json or embeds hardcoded ntfy topics or API keys."""
         gitignore_path = os.path.join(REPO_ROOT, ".gitignore")
