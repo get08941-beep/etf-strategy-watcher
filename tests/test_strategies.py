@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""
+Offline Unit & Strategy-Invariant Test Suite for Market Signal Watcher.
+- Runs 100% offline with synthetic dummy portfolio data (ZERO real holdings, target prices, or secrets).
+- Guards against regressions across all critical buying rules, premium gates, macro brakes,
+  intraday volume normalization, leveraged time-stops, and public-repo privacy hygiene.
+"""
+import os
+import re
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import adversarial_review as ar
+import monitor_portfolio as mp
+
+TW_TZ = timezone(timedelta(hours=8))
+
+
+def make_synthetic_cfg():
+    """Return a purely synthetic portfolio config with round placeholder values."""
+    return {
+        "twse_deep_discount_pct": -0.50,
+        "holdings": [
+            {"code": "0050", "category": "國內ETF", "yf_symbol": "0050.TW", "units": 1000, "currency": "TWD", "reference_price": 100.0},
+            {"code": "00713", "category": "國內ETF", "yf_symbol": "00713.TW", "units": 1000, "currency": "TWD", "reference_price": 50.0},
+            {"code": "00878", "category": "國內ETF", "yf_symbol": "00878.TW", "units": 1000, "currency": "TWD", "reference_price": 20.0},
+            {"code": "00406A", "category": "國內ETF", "yf_symbol": "00406A.TW", "units": 1000, "currency": "TWD", "reference_price": 10.0},
+            {"code": "00931B", "category": "國內ETF", "yf_symbol": "00931B.TWO", "units": 1000, "currency": "TWD", "reference_price": 15.0},
+            {"code": "00687B", "category": "國內ETF", "yf_symbol": "00687B.TWO", "units": 1000, "currency": "TWD", "reference_price": 30.0},
+            {"code": "00937B", "category": "國內ETF", "yf_symbol": "00937B.TWO", "units": 1000, "currency": "TWD", "reference_price": 15.0},
+            {"code": "00933B", "category": "國內ETF", "yf_symbol": "00933B.TWO", "units": 1000, "currency": "TWD", "reference_price": 16.0},
+        ],
+        "custom_strategies": {
+            "0050": {
+                "yf_symbol": "0050.TW",
+                "max_abs_premium_pct": 0.30,
+                "near_alert_pct": 1.5,
+                "deep_floor_bias20_pct": -6.0,
+                "deep_floor_vol_mult": 1.5,
+                "floor_bias20_min_pct": -4.89,
+                "floor_rsi14_max": 35.0,
+                "tiers": [
+                    {"tier": "第2階", "price": 90.0, "shares": 1000, "est_twd": 90000},
+                    {"tier": "第3階", "price": 80.0, "shares": 2000, "est_twd": 160000},
+                ],
+            },
+            "00713": {
+                "yf_symbol": "00713.TW",
+                "max_abs_premium_pct": 0.30,
+                "confirm_rsi14": 32.0,
+                "nhi_safe_max_lots": 10,
+                "held_lots": 2,
+                "target_prices": [
+                    {"label": "第1目標", "price": 48.0},
+                    {"label": "第2目標", "price": 45.0},
+                ],
+            },
+            "00878": {
+                "yf_symbol": "00878.TW",
+                "max_abs_premium_pct": 0.30,
+                "confirm_rsi14": 32.0,
+                "nhi_safe_max_lots": 20,
+                "held_lots": 5,
+                "target_prices": [{"label": "第1目標", "price": 18.0}],
+            },
+            "00406A": {
+                "yf_symbol": "00406A.TW",
+                "no_chase_premium_pct": 1.0,
+                "max_total_asset_pct": 5.0,
+                "friday_tdcc_reminder": True,
+            },
+            "00685L": {
+                "yf_symbol": "00685L.TW",
+                "safe_premium_pct": 0.50,
+                "hard_stop_premium_pct": 0.80,
+                "track_a_0050_bias20_pct": -3.0,
+                "track_b_0050_rsi14": 32.0,
+                "hard_stop_loss_pct": -10.0,
+                "tp1_gain_pct": 15.0,
+                "tp2_gain_min_pct": 25.0,
+                "max_hold_trading_days": 25,
+                "entry_cost": None,
+                "entry_date": None,
+            },
+            "00931B": {"yf_symbol": "00931B.TWO"},
+            "00687B": {"yf_symbol": "00687B.TWO"},
+            "00937B": {"yf_symbol": "00937B.TWO"},
+            "00933B": {"yf_symbol": "00933B.TWO"},
+            "00864B": {"yf_symbol": "00864B.TWO"},
+            "VOO": {
+                "yf_symbol": "VOO",
+                "reserve_usd": 10000,
+                "correction_drawdown_pct": -10.0,
+                "tier1_drawdown_pct": -15.0,
+                "tier2_drawdown_pct": -20.0,
+                "tier1_alloc_pct": 35,
+                "tier2_alloc_pct": 65,
+            },
+            "GLDM": {
+                "yf_symbol": "GLDM",
+                "target_min_pct": 3.0,
+                "target_max_pct": 5.0,
+                "uptrend_dip_pct": -5.0,
+                "downtrend_rsi_reclaim": 40.0,
+                "downtrend_rsi_floor": 35.0,
+            },
+        },
+        "credit_spread": {
+            "levels_bps": {"yellow_min": 120, "orange_min": 150, "red_min": 200},
+            "bond_etf_drawdown_orange_pct": -10.0,
+        },
+    }
+
+
+def make_snap(
+    price=100.0,
+    prev_close=100.0,
+    ma5_p=100.0,
+    ma5_p_prev=100.0,
+    ma20_p=100.0,
+    ma60=95.0,
+    ma200=90.0,
+    bb_up_p=115.0,
+    bias20_pct=0.0,
+    min_bias20_5d=0.0,
+    rsi14=50.0,
+    min_rsi14_5d=50.0,
+    min_rsi14_10d=50.0,
+    min_rsi14_15d=50.0,
+    vol_ratio=1.0,
+    dd_52w_pct=-2.0,
+    dd_60d_pct=-2.0,
+    dd_120d_pct=-2.0,
+    hi_52w=105.0,
+    date="2026-12-31",
+    dates=None,
+):
+    return {
+        "date": date,
+        "dates": dates or [date],
+        "price": price,
+        "prev_close": prev_close,
+        "adj": price,
+        "high": price,
+        "low": price,
+        "prev_low": prev_close,
+        "vol": 1000.0,
+        "avg_vol20": 1000.0,
+        "raw_vol_ratio": vol_ratio,
+        "vol_mult": 1.0,
+        "vol_projected": False,
+        "vol_ratio": vol_ratio,
+        "day_chg_pct": 0.0,
+        "ma5_p": ma5_p,
+        "ma5_p_prev": ma5_p_prev,
+        "ma20_p": ma20_p,
+        "bb_up_p": bb_up_p,
+        "bb_lo_p": 85.0,
+        "bias20_pct": bias20_pct,
+        "min_bias20_5d": min_bias20_5d,
+        "hi_52w": hi_52w,
+        "hi_120d": hi_52w,
+        "hi_60d": hi_52w,
+        "lo_20d": 90.0,
+        "dd_52w_pct": dd_52w_pct,
+        "dd_120d_pct": dd_120d_pct,
+        "dd_60d_pct": dd_60d_pct,
+        "ma10": ma5_p,
+        "ma20": ma20_p,
+        "ma60": ma60,
+        "ma200": ma200,
+        "above_ma200": price > ma200,
+        "ma20_prev": ma20_p,
+        "ma60_prev": ma60,
+        "rsi2": 50.0,
+        "rsi14": rsi14,
+        "rsi14_prev": rsi14,
+        "min_rsi14_5d": min_rsi14_5d,
+        "min_rsi14_10d": min_rsi14_10d,
+        "min_rsi14_15d": min_rsi14_15d,
+        "bb_lo": 85.0,
+        "bb_up": bb_up_p,
+        "z20": 0.0,
+        "slope20_score": None,
+        "slope20_r2": None,
+        "slope20_score_prev": None,
+        "slope20_r2_prev": None,
+        "ewmac": None,
+        "ewmac_prev": None,
+    }
+
+
+class TestStrategyInvariants(unittest.TestCase):
+    def test_deep_discount_strict_whitelist_blocks_long_bonds_and_satellites(self):
+        """Regression guard: long-duration bonds (00931B/00687B), satellites (00406A),
+        short bonds (00864B), leveraged ETFs (00685L), and green-light IG bonds (00937B/00933B)
+        must NEVER emit deep-discount buy alerts.
+        """
+        cfg = make_synthetic_cfg()
+        snaps = {
+            "0050": make_snap(price=100.0),
+            "00713": make_snap(price=55.0),
+            "00878": make_snap(price=22.0),
+            "00406A": make_snap(price=10.0),
+            "00685L": make_snap(price=80.0),
+        }
+        twse_nav = {
+            "00931B": {"market_price": 14.5, "est_nav": 14.8, "premium_pct": -2.03},
+            "00687B": {"market_price": 29.0, "est_nav": 29.5, "premium_pct": -1.69},
+            "00937B": {"market_price": 14.7, "est_nav": 15.0, "premium_pct": -2.00},
+            "00933B": {"market_price": 15.7, "est_nav": 16.0, "premium_pct": -1.88},
+            "00406A": {"market_price": 9.8, "est_nav": 10.0, "premium_pct": -2.00},
+            "00864B": {"market_price": 40.0, "est_nav": 40.5, "premium_pct": -1.23},
+            "00685L": {"market_price": 78.0, "est_nav": 80.0, "premium_pct": -2.50},
+            "0050": {"market_price": 99.2, "est_nav": 100.0, "premium_pct": -0.80},
+        }
+        alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd=1_000_000, is_friday=False)
+        disc_codes = {a["code"] for a in alerts if "DEEP_DISCOUNT" in a["key_suffix"]}
+        self.assertEqual(disc_codes, {"0050"})
+        forbidden = {"00931B", "00687B", "00937B", "00933B", "00406A", "00864B", "00685L"}
+        for a in alerts:
+            self.assertNotIn(a["code"], forbidden, f"Forbidden code emitted alert: {a}")
+
+    def test_00685l_premium_hard_stop_never_triggers_urgent_buy(self):
+        """Bug 1 regression: 00685L V3 entry blocked by > +0.80% premium MUST NOT enter buy_hits."""
+        cfg = make_synthetic_cfg()
+        snaps = {
+            "0050": make_snap(price=98.0, ma60=95.0, min_bias20_5d=-3.5),
+            "00685L": make_snap(price=82.0, prev_close=79.5, ma5_p=81.0, ma5_p_prev=80.0),
+        }
+        twse_nav = {"00685L": {"market_price": 82.0, "est_nav": 81.1, "premium_pct": 1.11}}
+        alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd=1_000_000, is_friday=False)
+        v3_alerts = [a for a in alerts if "00685L:V3_TRACK_A" in a["key_suffix"]]
+        self.assertEqual(len(v3_alerts), 1)
+        self.assertTrue(v3_alerts[0].get("blocked"))
+        self.assertIn(":PREM_BLOCKED", v3_alerts[0]["key_suffix"])
+        self.assertLessEqual(v3_alerts[0]["level"], 3)
+
+        buy_hits, max_prio = mp.classify_alerts(alerts)
+        self.assertEqual(buy_hits, [])
+        self.assertLess(max_prio, 5)
+
+    def test_tw_spot_premium_hard_gate_blocks_overpriced_0050_and_00713(self):
+        """Bug 3 regression: 0050/00713 hitting target price with premium > +0.30% must be blocked."""
+        cfg = make_synthetic_cfg()
+        snaps = {
+            "0050": make_snap(price=89.5),
+            "00713": make_snap(price=47.5, rsi14=29.0),
+        }
+        # Overpriced premium (+0.55%) -> blocked
+        nav_high = {
+            "0050": {"market_price": 89.5, "est_nav": 89.0, "premium_pct": 0.56},
+            "00713": {"market_price": 47.5, "est_nav": 47.2, "premium_pct": 0.64},
+        }
+        alerts_blocked = mp.evaluate_custom_tw_strategies(cfg, snaps, nav_high, total_twd=1_000_000, is_friday=False)
+        buy_hits_blocked, _ = mp.classify_alerts(alerts_blocked)
+        self.assertEqual(buy_hits_blocked, [])
+        self.assertTrue(all(a.get("blocked") for a in alerts_blocked))
+
+        # Clean premium (+0.10%) -> fires normally
+        nav_ok = {
+            "0050": {"market_price": 89.5, "est_nav": 89.41, "premium_pct": 0.10},
+            "00713": {"market_price": 47.5, "est_nav": 47.45, "premium_pct": 0.11},
+        }
+        alerts_ok = mp.evaluate_custom_tw_strategies(cfg, snaps, nav_ok, total_twd=1_000_000, is_friday=False)
+        buy_hits_ok, max_prio_ok = mp.classify_alerts(alerts_ok)
+        self.assertEqual({a["code"] for a in buy_hits_ok}, {"0050", "00713"})
+        self.assertEqual(max_prio_ok, 5)
+
+    def test_macro_gate_blocks_00685l_and_guards_spot_buys_but_preserves_stops_and_crash(self):
+        """Bug 2 regression: DAA red (2/2) or VIX panic inversion (>=1.05) must gate leveraged & spot buys,
+        while preserving stop-losses and generational crash alerts (VOO -20%, IG OAS RED).
+        """
+        raw_alerts = [
+            {"level": 5, "key_suffix": "00685L:V3_TRACK_A", "code": "00685L", "headline": "685 buy", "detail": "d"},
+            {"level": 5, "key_suffix": "0050:TIER_90.0", "code": "0050", "headline": "50 tier", "detail": "d"},
+            {"level": 5, "key_suffix": "VOO:DD15", "code": "VOO", "headline": "voo -15%", "detail": "d"},
+            {"level": 5, "key_suffix": "VOO:DD20", "code": "VOO", "headline": "voo -20%", "detail": "d"},
+            {"level": 5, "key_suffix": "IG_OAS:RED", "code": "債券燈號", "headline": "oas red", "detail": "d"},
+            {"level": 5, "key_suffix": "00685L:HARD_STOP", "code": "00685L", "headline": "hard stop", "detail": "d"},
+        ]
+        daa_red = {"bad": 2, "vwo_pct": -5.0, "agg_pct": -2.0, "lamp": "🔴 紅燈"}
+        vix_inv = {"panic_brake": True, "ratio": 1.12, "lamp": "🔴 恐慌倒掛煞車"}
+
+        gated = mp.apply_macro_gates(raw_alerts, daa_canary=daa_red, vix_term=vix_inv)
+        by_orig = {a["key_suffix"].split(":MACRO_")[0]: a for a in gated}
+
+        self.assertTrue(by_orig["00685L:V3_TRACK_A"].get("blocked"))
+        self.assertTrue(by_orig["0050:TIER_90.0"].get("blocked"))
+        self.assertTrue(by_orig["VOO:DD15"].get("blocked"))
+        self.assertFalse(by_orig["VOO:DD20"].get("blocked", False))
+        self.assertFalse(by_orig["IG_OAS:RED"].get("blocked", False))
+        self.assertFalse(by_orig["00685L:HARD_STOP"].get("blocked", False))
+        self.assertEqual(by_orig["00685L:HARD_STOP"]["level"], 5)
+
+        buy_hits, _ = mp.classify_alerts(gated)
+        self.assertEqual({a["key_suffix"] for a in buy_hits}, {"VOO:DD20", "IG_OAS:RED"})
+
+    def test_intraday_volume_multiplier_and_zero_stale_volume(self):
+        """Bug 4 regression: time-of-day volume multiplier normalizes partial TW session volume,
+        and zero-volume synthetic bars never produce fake 1.5x spikes.
+        """
+        # 11:15 TST on Wednesday = 135 mins elapsed -> 270 / 135 = 2.0x
+        midday = datetime(2026, 12, 30, 11, 15, tzinfo=TW_TZ)
+        self.assertAlmostEqual(mp.estimate_tw_intraday_vol_multiplier(midday), 2.0, places=3)
+
+        # 09:05 TST -> floored at 15 mins -> 270 / 15 = 18 -> capped at 8.0x
+        early = datetime(2026, 12, 30, 9, 5, tzinfo=TW_TZ)
+        self.assertAlmostEqual(mp.estimate_tw_intraday_vol_multiplier(early), 8.0, places=3)
+
+        # 14:00 TST (after close) & Saturday -> 1.0x
+        after_close = datetime(2026, 12, 30, 14, 0, tzinfo=TW_TZ)
+        weekend = datetime(2026, 12, 26, 10, 30, tzinfo=TW_TZ)
+        self.assertEqual(mp.estimate_tw_intraday_vol_multiplier(after_close), 1.0)
+        self.assertEqual(mp.estimate_tw_intraday_vol_multiplier(weekend), 1.0)
+
+        # Snapshot volume projection & zero-volume safety
+        rows = [
+            {"date": f"2026-11-{d:02d}", "close": 100.0, "adj": 100.0, "high": 101.0, "low": 99.0, "vol": 1000.0}
+            for d in range(1, 25)
+        ]
+        rows.append({"date": "2026-12-01", "close": 93.0, "adj": 93.0, "high": 94.0, "low": 92.0, "vol": 800.0})
+        snap_proj = mp.calc_snapshot(rows, intraday_vol_mult=2.0)
+        self.assertAlmostEqual(snap_proj["raw_vol_ratio"], 0.8, places=3)
+        self.assertAlmostEqual(snap_proj["vol_ratio"], 1.6, places=3)
+        self.assertTrue(snap_proj["vol_projected"])
+
+        rows[-1]["vol"] = 0.0
+        snap_zero = mp.calc_snapshot(rows, intraday_vol_mult=2.0)
+        self.assertEqual(snap_zero["vol_ratio"], 0.0)
+        self.assertFalse(snap_zero["vol_projected"])
+
+    def test_00685l_time_stop_triggers_at_25_trading_days(self):
+        """Bug 5 regression: 00685L triggers TIME_STOP once >= 25 trading days have elapsed."""
+        cfg = make_synthetic_cfg()
+        cfg["custom_strategies"]["00685L"]["entry_cost"] = 80.0
+        cfg["custom_strategies"]["00685L"]["entry_date"] = "2026-11-01"
+        cfg["custom_strategies"]["00685L"]["max_hold_trading_days"] = 25
+
+        # 26 trading dates strictly after 2026-11-01
+        dates_26 = [f"2026-11-{d:02d}" for d in range(2, 28)]
+        snaps = {
+            "0050": make_snap(price=100.0, bb_up_p=120.0),
+            "00685L": make_snap(price=81.0, ma20_p=85.0, date=dates_26[-1], dates=dates_26),
+        }
+        alerts = mp.evaluate_custom_tw_strategies(cfg, snaps, {}, total_twd=1_000_000, is_friday=False)
+        self.assertTrue(any(a["key_suffix"] == "00685L:TIME_STOP" and a["level"] == 5 for a in alerts))
+
+        # Only 10 trading dates elapsed -> must NOT fire TIME_STOP
+        dates_10 = dates_26[:10]
+        snaps["00685L"] = make_snap(price=81.0, ma20_p=85.0, date=dates_10[-1], dates=dates_10)
+        alerts_early = mp.evaluate_custom_tw_strategies(cfg, snaps, {}, total_twd=1_000_000, is_friday=False)
+        self.assertFalse(any(a["key_suffix"] == "00685L:TIME_STOP" for a in alerts_early))
+
+    def test_adversarial_review_macro_badges_read_lamp_keys(self):
+        """Bug 6 regression: adversarial_review.format_macro_badges must extract 'lamp' keys cleanly."""
+        daa = {"bad": 0, "lamp": "🟢 綠燈 (0/2 正常執行風險策略)"}
+        vix_ts = {"ratio": 0.88, "lamp": "🟢 平靜正價差 (0.880)"}
+        badges = ar.format_macro_badges(daa, vix_ts)
+        self.assertEqual(len(badges), 2)
+        self.assertIn("DAA金絲雀:🟢 綠燈", badges[0])
+        self.assertIn("VIX/VIX3M=0.88(🟢 平靜正價差 (0.880))", badges[1])
+
+    def test_gldm_falling_knife_guard_vs_uptrend_dip(self):
+        """Verify GLDM blocks blind -10% catching below MA200, and fires -5% dip above MA200."""
+        cfg = make_synthetic_cfg()
+        snaps_knife = {
+            "GLDM": make_snap(price=80.0, ma20_p=86.0, ma200=90.0, dd_60d_pct=-12.0, rsi14=28.0),
+        }
+        alerts_knife, _ = mp.evaluate_us_and_macro_strategies(cfg, snaps_knife, {}, 90.0, "TEST", 1_000_000)
+        self.assertTrue(any(a["key_suffix"] == "GLDM:FALLING_KNIFE_GUARD" for a in alerts_knife))
+        buy_hits_knife, _ = mp.classify_alerts(alerts_knife)
+        self.assertEqual(buy_hits_knife, [])
+
+        snaps_up = {
+            "GLDM": make_snap(price=95.0, ma20_p=98.0, ma200=88.0, dd_60d_pct=-6.0, rsi14=42.0),
+        }
+        alerts_up, _ = mp.evaluate_us_and_macro_strategies(cfg, snaps_up, {}, 90.0, "TEST", 1_000_000)
+        buy_hits_up, _ = mp.classify_alerts(alerts_up)
+        self.assertEqual([a["key_suffix"] for a in buy_hits_up], ["GLDM:V3_UPTREND_DIP"])
+
+    def test_truncate_rows_to_date_replay_integrity(self):
+        """Verify --replay-date truncation drops future bars strictly after cutoff_date."""
+        rows = [
+            {"date": "2026-12-29", "close": 100.0},
+            {"date": "2026-12-30", "close": 101.0},
+            {"date": "2026-12-31", "close": 102.0},
+            {"date": "2027-01-02", "close": 105.0},
+        ]
+        cut = mp.truncate_rows_to_date(rows, "2026-12-31")
+        self.assertEqual([r["date"] for r in cut], ["2026-12-29", "2026-12-30", "2026-12-31"])
+
+    def test_zero_leak_public_repo_hygiene(self):
+        """Ensure public repo never tracks portfolio.json or embeds hardcoded ntfy topics or API keys."""
+        gitignore_path = os.path.join(REPO_ROOT, ".gitignore")
+        with open(gitignore_path, "r", encoding="utf-8") as f:
+            gi = f.read()
+        self.assertIn("portfolio.json", gi)
+
+        secret_patterns = [
+            re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"),
+            re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+            re.compile(r"https://ntfy\.sh/[A-Za-z0-9_-]{8,}"),
+        ]
+        for rel in ("monitor_portfolio.py", "adversarial_review.py", "tests/test_strategies.py"):
+            full = os.path.join(REPO_ROOT, rel)
+            with open(full, "r", encoding="utf-8") as f:
+                txt = f.read()
+            for pat in secret_patterns:
+                self.assertIsNone(pat.search(txt), f"Potential secret leaked in {rel}: {pat.pattern}")
+
+
+if __name__ == "__main__":
+    unittest.main()

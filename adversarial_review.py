@@ -39,6 +39,19 @@ def fwd_stats(adj, idxs, horizon=60, cooldown=20):
     }
 
 
+def format_macro_badges(daa, vix_ts):
+    """Format DAA Canary and VIX term-structure badges using canonical 'lamp' keys."""
+    badges = []
+    if daa:
+        daa_lbl = daa.get("lamp") or daa.get("label")
+        if daa_lbl:
+            badges.append(f"DAA金絲雀:{daa_lbl}")
+    if vix_ts and vix_ts.get("ratio") is not None:
+        vix_lbl = vix_ts.get("lamp") or vix_ts.get("tag") or ""
+        badges.append(f"VIX/VIX3M={vix_ts['ratio']:.2f}({vix_lbl})")
+    return badges
+
+
 def run_adversarial_audit(cfg):
     now_tw = datetime.now(TW_TZ)
     time_str = now_tw.strftime("%Y-%m-%d %H:%M TST")
@@ -64,20 +77,18 @@ def run_adversarial_audit(cfg):
     oas_bps, oas_src = mp.get_ig_oas(cfg, r_lqd, r_ief)
     s_tnx = mp.calc_snapshot(r_tnx[-260:])
 
-    # Optional macro regime overlays from monitor_portfolio.py (DAA Canary + VIX Term Structure)
-    macro_badges = []
+    # Macro regime overlays from monitor_portfolio.py (DAA Canary + VIX Term Structure)
+    daa = None
+    vix_ts = None
     try:
         daa = mp.fetch_daa_canary()
-        if daa and daa.get("label"):
-            macro_badges.append(f"DAA金絲雀:{daa['label']}")
     except Exception:
         pass
     try:
         vix_ts = mp.fetch_vix_term_structure()
-        if vix_ts and vix_ts.get("ratio") is not None:
-            macro_badges.append(f"VIX/VIX3M={vix_ts['ratio']:.2f}({vix_ts.get('tag', '')})")
     except Exception:
         pass
+    macro_badges = format_macro_badges(daa, vix_ts)
 
     # 1. 0050 Champion vs Challenger Live Proof (Bear/Bull MA200 split)
     c50 = [r["close"] for r in r50]
@@ -199,6 +210,10 @@ def run_adversarial_audit(cfg):
     # 6. Red-Team Flags & Deterministic Next-Day Discipline
     red_flags = []
     next_actions = []
+    if daa and daa.get("bad", 0) >= 2:
+        red_flags.append(f"DAA 金絲雀雙轉負 (2/2：VWO {daa['vwo_pct']:+.1f}% / AGG {daa['agg_pct']:+.1f}%)，總經煞車生效中，禁追高與正2槓桿")
+    if vix_ts and vix_ts.get("panic_brake"):
+        red_flags.append(f"VIX/VIX3M 恐慌倒掛 ({vix_ts['ratio']:.3f} ≥ 1.05)，盤中急購訊號已自動降級攔截，待回落 < 0.98 再分批進場")
     if gld_falling_knife:
         red_flags.append(f"GLDM 仍於年線與月線(${ma20_g:.2f})下，禁盲接（距確認買點差{dist_ma20_g:+.1f}%）")
         next_actions.append(f"GLDM 站上月線 ${ma20_g:.2f} 且 RSI14≥40 才啟動第一批")

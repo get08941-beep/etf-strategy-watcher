@@ -100,15 +100,21 @@ def fetch_twse_etf_nav():
     return result
 
 
-def fetch_fred_ig_oas():
+def fetch_fred_ig_oas(cutoff_date=None):
     """Fetch official ICE BofA US Corporate Index OAS (BAMLC0A0CM) in bps from FRED."""
     try:
-        since = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%d")
+        if cutoff_date:
+            base_dt = datetime.strptime(cutoff_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        else:
+            base_dt = datetime.now(timezone.utc)
+        since = (base_dt - timedelta(days=45)).strftime("%Y-%m-%d")
         url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLC0A0CM&cosd={since}"
         csv_txt = http_get_text(url, timeout=8, retries=1)
         for line in reversed(csv_txt.strip().splitlines()):
             parts = line.strip().split(",")
             if len(parts) == 2 and parts[1] not in ("", ".") and parts[0] != "observation_date":
+                if cutoff_date and parts[0] > cutoff_date:
+                    continue
                 return round(float(parts[1]) * 100.0, 1), parts[0]
     except Exception:
         pass
@@ -466,11 +472,20 @@ def _keller_13612w_pct(rows):
     return ((12.0 * r1 + 4.0 * r3 + 2.0 * r6 + 1.0 * r12) / 19.0) * 100.0
 
 
-def fetch_daa_canary():
+def truncate_rows_to_date(rows, cutoff_date=None):
+    """Return rows with date <= cutoff_date (YYYY-MM-DD) for deterministic historical replay."""
+    if not cutoff_date or not rows:
+        return rows
+    return [r for r in rows if r.get("date", "") <= cutoff_date]
+
+
+def fetch_daa_canary(cutoff_date=None):
     """Fetch Keller DAA Canary Universe (VWO + AGG) weighted momentum regime signal."""
     try:
         vwo_rows, _ = fetch_series("VWO", "2y")
         agg_rows, _ = fetch_series("AGG", "2y")
+        vwo_rows = truncate_rows_to_date(vwo_rows, cutoff_date)
+        agg_rows = truncate_rows_to_date(agg_rows, cutoff_date)
         vwo_pct = _keller_13612w_pct(vwo_rows)
         agg_pct = _keller_13612w_pct(agg_rows)
         if vwo_pct is None or agg_pct is None:
@@ -492,11 +507,14 @@ def fetch_daa_canary():
         return None
 
 
-def fetch_vix_term_structure():
+def fetch_vix_term_structure(cutoff_date=None):
     """Fetch ^VIX / ^VIX3M volatility term structure (panic inversion brake & right-side reversal)."""
     try:
-        vix_rows, _ = fetch_series("^VIX", "3mo")
-        vix3m_rows, _ = fetch_series("^VIX3M", "3mo")
+        rng = "2y" if cutoff_date else "3mo"
+        vix_rows, _ = fetch_series("^VIX", rng)
+        vix3m_rows, _ = fetch_series("^VIX3M", rng)
+        vix_rows = truncate_rows_to_date(vix_rows, cutoff_date)
+        vix3m_rows = truncate_rows_to_date(vix3m_rows, cutoff_date)
         v3_map = {r["date"]: r["close"] for r in vix3m_rows if r.get("close") and r["close"] > 0}
         ratios = []
         last_vix, last_v3 = None, None
@@ -775,7 +793,45 @@ def fetch_finmind_tw_futures_and_margin(lookback_days=14):
     return out if out else None
 
 
-def calc_snapshot(rows):
+def estimate_tw_intraday_vol_multiplier(now_tw):
+    """Project partial TWSE intraday volume (09:00-13:30 TST, 270 mins) to full-day equivalent.
+    Floors elapsed minutes at 15 min and caps multiplier at 8.0x to avoid opening-auction noise.
+    Returns 1.0 outside regular TW trading hours or on weekends.
+    """
+    if now_tw is None or now_tw.weekday() >= 5:
+        return 1.0
+    mins_since_open = (now_tw.hour - 9) * 60.0 + now_tw.minute + now_tw.second / 60.0
+    if mins_since_open <= 0.0 or mins_since_open >= 270.0:
+        return 1.0
+    elapsed = max(15.0, mins_since_open)
+    return min(8.0, 270.0 / elapsed)
+
+
+def count_trading_days_since(entry_date_str, dates=None, current_date_str=None):
+    """Count trading days elapsed strictly after entry_date_str up to latest date."""
+    if not entry_date_str:
+        return 0
+    if dates:
+        latest = dates[-1]
+        if entry_date_str <= latest:
+            return sum(1 for d in dates if d > entry_date_str)
+    if current_date_str and entry_date_str < current_date_str:
+        try:
+            d0 = datetime.strptime(entry_date_str, "%Y-%m-%d").date()
+            d1 = datetime.strptime(current_date_str, "%Y-%m-%d").date()
+            days = 0
+            cur = d0 + timedelta(days=1)
+            while cur <= d1:
+                if cur.weekday() < 5:
+                    days += 1
+                cur += timedelta(days=1)
+            return days
+        except ValueError:
+            return 0
+    return 0
+
+
+def calc_snapshot(rows, intraday_vol_mult=1.0):
     close = [r["close"] for r in rows]
     adj = [r["adj"] for r in rows]
     high = [r["high"] for r in rows]
@@ -803,7 +859,9 @@ def calc_snapshot(rows):
 
     vol_window = [v for v in vol[max(0, i - 20) : i] if v > 0]
     avg_vol20 = sum(vol_window) / len(vol_window) if vol_window else 0.0
-    vol_ratio = (vol[i] / avg_vol20) if avg_vol20 > 0 else 0.0
+    mult = max(1.0, float(intraday_vol_mult or 1.0))
+    raw_vol_ratio = (vol[i] / avg_vol20) if avg_vol20 > 0 else 0.0
+    vol_ratio = (raw_vol_ratio * mult) if vol[i] > 0 else 0.0
 
     hi_52w = max(high[-252:]) if high else close[i]
     hi_120d = max(high[-120:]) if high else close[i]
@@ -822,6 +880,7 @@ def calc_snapshot(rows):
 
     return {
         "date": rows[i]["date"],
+        "dates": [r["date"] for r in rows[-60:]],
         "price": close[i],
         "prev_close": prev_close,
         "adj": adj[i],
@@ -830,6 +889,9 @@ def calc_snapshot(rows):
         "prev_low": low[i - 1] if i >= 1 else low[i],
         "vol": vol[i],
         "avg_vol20": avg_vol20,
+        "raw_vol_ratio": raw_vol_ratio,
+        "vol_mult": mult,
+        "vol_projected": bool(mult > 1.001 and vol[i] > 0),
         "vol_ratio": vol_ratio,
         "day_chg_pct": day_chg_pct,
         "ma5_p": ma5_p[i],
@@ -871,8 +933,8 @@ def calc_snapshot(rows):
     }
 
 
-def get_ig_oas(cfg, lqd_rows, ief_rows):
-    fred_bps, fred_date = fetch_fred_ig_oas()
+def get_ig_oas(cfg, lqd_rows, ief_rows, cutoff_date=None):
+    fred_bps, fred_date = fetch_fred_ig_oas(cutoff_date=cutoff_date)
     if fred_bps is not None:
         return fred_bps, f"FRED {fred_date}"
 
@@ -906,6 +968,31 @@ def holding_units(cfg, code):
     return sum(float(h["units"]) for h in cfg.get("holdings", []) if h["code"] == code)
 
 
+def _build_tw_buy_alert(code, p_val, max_abs, level, key_suffix, headline, detail):
+    """Build a TW ETF buy alert with a hard premium gate (never fire urgent buy above +max_abs%)."""
+    if max_abs is not None and p_val is not None:
+        max_f = float(max_abs)
+        if p_val > max_f:
+            return {
+                "level": 3,
+                "key_suffix": f"{key_suffix}:PREM_BLOCKED",
+                "code": code,
+                "blocked": True,
+                "block_reason": f"溢價{p_val:+.2f}%>+{max_f:.2f}%",
+                "headline": f"🛑 {code} 達買點但溢價超標 ({p_val:+.2f}% > +{max_f:.2f}%) 暫緩買進！",
+                "detail": f"原訊號：{headline}｜{detail}",
+            }
+        if p_val < -max_f:
+            detail = f"{detail}｜⚠️深度折價({p_val:+.2f}%)請核對即時淨值並用限價單"
+    return {
+        "level": level,
+        "key_suffix": key_suffix,
+        "code": code,
+        "headline": headline,
+        "detail": detail,
+    }
+
+
 def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
     alerts = []
     cs = cfg.get("custom_strategies", {})
@@ -913,7 +1000,8 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
     # 1. Core TW index ETF (e.g. 0050)
     if "0050" in cs and "0050" in snaps:
         s50, c50 = snaps["0050"], cs["0050"]
-        p50_txt, _ = prem_str(twse_nav, "0050", c50.get("max_abs_premium_pct"))
+        max_p50 = c50.get("max_abs_premium_pct", 0.30)
+        p50_txt, p50_val = prem_str(twse_nav, "0050", max_p50)
         matched_tier = None
         for t in sorted(c50.get("tiers", []), key=lambda x: x["price"]):
             if s50["price"] <= t["price"]:
@@ -921,11 +1009,11 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                 break
         if matched_tier:
             shares_note = f"買 {matched_tier['shares']:,} 股（約 {matched_tier['est_twd']/10000:.1f} 萬）" if matched_tier.get("shares") else "股災大額加碼區"
-            alerts.append({
-                "level": 5, "key_suffix": f"0050:TIER_{matched_tier['price']}", "code": "0050",
-                "headline": f"🔥 0050 到價觸發【{matched_tier['tier']}】≤ {matched_tier['price']}",
-                "detail": f"現價 {s50['price']:.2f}（{p50_txt}）｜計畫：{shares_note}",
-            })
+            alerts.append(_build_tw_buy_alert(
+                "0050", p50_val, max_p50, 5, f"0050:TIER_{matched_tier['price']}",
+                f"🔥 0050 到價觸發【{matched_tier['tier']}】≤ {matched_tier['price']}",
+                f"現價 {s50['price']:.2f}（{p50_txt}）｜計畫：{shares_note}",
+            ))
         elif c50.get("tiers"):
             t2 = c50["tiers"][0]
             dist_pct = (s50["price"] / t2["price"] - 1.0) * 100.0
@@ -936,18 +1024,19 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                     "detail": f"現價 {s50['price']:.2f}（{p50_txt}），準備低接 {t2['shares']:,} 股",
                 })
 
+        vol_tag = f"{s50['vol_ratio']:.2f}x(盤中推估)" if s50.get("vol_projected") else f"{s50['vol_ratio']:.2f}x"
         if s50["bias20_pct"] <= c50.get("deep_floor_bias20_pct", -6.0) and s50["vol_ratio"] >= c50.get("deep_floor_vol_mult", 1.5):
-            alerts.append({
-                "level": 5, "key_suffix": "0050:DEEP_FLOOR_VOL", "code": "0050",
-                "headline": "🚨 0050 深度抄底加強訊號【月乖離≤-6%＋1.5x爆量】(120D勝率90%)！",
-                "detail": f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、量比 {s50['vol_ratio']:.2f}x｜{p50_txt}",
-            })
+            alerts.append(_build_tw_buy_alert(
+                "0050", p50_val, max_p50, 5, "0050:DEEP_FLOOR_VOL",
+                "🚨 0050 深度抄底加強訊號【月乖離≤-6%＋1.5x爆量】(120D勝率90%)！",
+                f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、量比 {vol_tag}｜{p50_txt}",
+            ))
         elif s50["bias20_pct"] <= c50.get("floor_bias20_min_pct", -4.89) and s50["rsi14"] is not None and s50["rsi14"] < c50.get("floor_rsi14_max", 35.0):
-            alerts.append({
-                "level": 4, "key_suffix": "0050:FLOOR_RSI", "code": "0050",
-                "headline": "🟢 0050 地板線＋RSI超賣訊號（120D勝率76.9%）",
-                "detail": f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、RSI14={s50['rsi14']:.1f}<35｜{p50_txt}",
-            })
+            alerts.append(_build_tw_buy_alert(
+                "0050", p50_val, max_p50, 4, "0050:FLOOR_RSI",
+                "🟢 0050 地板線＋RSI超賣訊號（120D勝率76.9%）",
+                f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、RSI14={s50['rsi14']:.1f}<35｜{p50_txt}",
+            ))
         elif (
             s50["min_rsi14_10d"] < c50.get("floor_rsi14_max", 35.0)
             and s50["ma5_p"] is not None
@@ -955,28 +1044,29 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
             and s50["price"] > s50["ma5_p"]
             and s50["prev_close"] <= s50["ma5_p_prev"]
         ):
-            alerts.append({
-                "level": 5, "key_suffix": "0050:V4_FLOOR_RECLAIM_MA5", "code": "0050",
-                "headline": "🔥 0050 V4右側止跌確認買點（60D勝率70.8%｜120D勝率82.6%）！",
-                "detail": f"近10日RSI14低點{s50['min_rsi14_10d']:.1f}<35後站回MA5({s50['ma5_p']:.2f})，平均回撤僅-5.9%｜{p50_txt}",
-            })
+            alerts.append(_build_tw_buy_alert(
+                "0050", p50_val, max_p50, 5, "0050:V4_FLOOR_RECLAIM_MA5",
+                "🔥 0050 V4右側止跌確認買點（60D勝率70.8%｜120D勝率82.6%）！",
+                f"近10日RSI14低點{s50['min_rsi14_10d']:.1f}<35後站回MA5({s50['ma5_p']:.2f})，平均回撤僅-5.9%｜{p50_txt}",
+            ))
 
     # 2. High-dividend target ETFs (00713, 00878)
     for div_code in ("00713", "00878"):
         if div_code not in cs or div_code not in snaps:
             continue
         sd, cd = snaps[div_code], cs[div_code]
-        pd_txt, _ = prem_str(twse_nav, div_code, cd.get("max_abs_premium_pct"))
+        max_pd = cd.get("max_abs_premium_pct", 0.30)
+        pd_txt, pd_val = prem_str(twse_nav, div_code, max_pd)
         for tp in sorted(cd.get("target_prices", []), key=lambda x: x["price"]):
             if sd["price"] <= tp["price"]:
                 rsi_ok = sd["rsi14"] is not None and sd["rsi14"] < cd.get("confirm_rsi14", 32.0)
                 rsi_bonus = f"＋✅RSI14={sd['rsi14']:.1f}<32雙確認(60D勝率77.8%)" if rsi_ok else f"（RSI14={sd['rsi14']:.1f}，建議小批分進）"
                 rem_lots = cd.get("nhi_safe_max_lots", 0) - cd.get("held_lots", 0)
-                alerts.append({
-                    "level": 5 if rsi_ok else 4, "key_suffix": f"{div_code}:TGT_{tp['price']}", "code": div_code,
-                    "headline": f"🔥 {div_code} 到價觸發【{tp['label']}】≤ {tp['price']}",
-                    "detail": f"現價 {sd['price']:.2f}（{pd_txt}）｜免二代健保尚有 {rem_lots} 張空間 {rsi_bonus}",
-                })
+                alerts.append(_build_tw_buy_alert(
+                    div_code, pd_val, max_pd, 5 if rsi_ok else 4, f"{div_code}:TGT_{tp['price']}",
+                    f"🔥 {div_code} 到價觸發【{tp['label']}】≤ {tp['price']}",
+                    f"現價 {sd['price']:.2f}（{pd_txt}）｜免二代健保尚有 {rem_lots} 張空間 {rsi_bonus}",
+                ))
                 break
         else:
             if cd.get("target_prices"):
@@ -1018,10 +1108,11 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
     if "00685L" in cs and "00685L" in snaps and "0050" in snaps:
         s685, c685, s50 = snaps["00685L"], cs["00685L"], snaps["0050"]
         p685_txt, p685 = prem_str(twse_nav, "00685L")
-        prem_blocked = (p685 is not None and p685 > c685.get("hard_stop_premium_pct", 0.80))
+        hard_prem = c685.get("hard_stop_premium_pct", 0.80)
+        prem_blocked = (p685 is not None and p685 > hard_prem)
         prem_warn = (p685 is not None and p685 > c685.get("safe_premium_pct", 0.50))
         prem_note = (
-            f"🛑溢價{p685:+.2f}%>0.8%強制停手！" if prem_blocked
+            f"🛑溢價{p685:+.2f}%>{hard_prem:.1f}%強制停手！" if prem_blocked
             else (f"⚠️溢價{p685:+.2f}%超0.5%安全線" if prem_warn else p685_txt)
         )
         r2_min = float(c685.get("slope_r2_min", 0.25))
@@ -1042,38 +1133,53 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
         )
         if s50["ma60"] and s50["adj"] > s50["ma60"] and s50["min_bias20_5d"] <= c685.get("track_a_0050_bias20_pct", -3.0) and reclaim_ma5:
             alerts.append({
-                "level": 4 if prem_blocked else 5, "key_suffix": "00685L:V3_TRACK_A", "code": "00685L",
+                "level": 3 if prem_blocked else 5,
+                "key_suffix": "00685L:V3_TRACK_A:PREM_BLOCKED" if prem_blocked else "00685L:V3_TRACK_A",
+                "code": "00685L",
+                "blocked": prem_blocked,
+                "block_reason": f"溢價{p685:+.2f}%>{hard_prem:.1f}%" if prem_blocked else None,
                 "headline": "🛑 00685L 多頭右側買點觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3多頭右側買點（5年勝率72.7%｜預算10萬）！",
                 "detail": f"0050站穩季線拉回({s50['min_bias20_5d']:+.1f}%)＋00685L站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-10%硬停損/25日時間停損｜{prem_note}",
             })
         elif s50["min_rsi14_5d"] < c685.get("track_b_0050_rsi14", 32.0) and reclaim_ma5:
             alerts.append({
-                "level": 4 if prem_blocked else 5, "key_suffix": "00685L:V3_TRACK_B", "code": "00685L",
+                "level": 3 if prem_blocked else 5,
+                "key_suffix": "00685L:V3_TRACK_B:PREM_BLOCKED" if prem_blocked else "00685L:V3_TRACK_B",
+                "code": "00685L",
+                "blocked": prem_blocked,
+                "block_reason": f"溢價{p685:+.2f}%>{hard_prem:.1f}%" if prem_blocked else None,
                 "headline": "🛑 00685L 恐慌反轉觸發但溢價超標停手！" if prem_blocked else "🔥 00685L V3恐慌右側反轉買點（PF 2.27｜預算10萬）！",
                 "detail": f"0050近5日RSI14低點{s50['min_rsi14_5d']:.1f}<32＋00685L翻紅站回MA5({s685['ma5_p']:.2f})｜{trend_note}｜設-12%硬停損｜{prem_note}",
             })
 
-        # 12Y backtest-verified 20d Log-Slope x R^2 trend-quality regime flip
+        # Secondary trend-quality confirmations (advisory level=3, never compete with primary V3 entry triggers)
         bull_now = (sc685 is not None and r2_685 is not None and sc685 > 0.0 and r2_685 >= r2_min)
         bull_prev = (sc685_p is not None and r2_685_p is not None and sc685_p > 0.0 and r2_685_p >= r2_min)
         if bull_now and not bull_prev and s685["ma20_p"] and s685["price"] > s685["ma20_p"]:
             alerts.append({
-                "level": 4, "key_suffix": "00685L:SLOPE_R2_TREND", "code": "00685L",
-                "headline": "🛑 00685L 斜率×R²轉強但溢價超標停手！" if prem_blocked else "🟢 00685L 20日斜率×R² 順勢確認（過濾盤整耗損）",
+                "level": 3,
+                "key_suffix": "00685L:SLOPE_R2_TREND:PREM_BLOCKED" if prem_blocked else "00685L:SLOPE_R2_TREND",
+                "code": "00685L",
+                "blocked": prem_blocked,
+                "headline": "🛑 00685L 斜率×R²轉強但溢價超標停手！" if prem_blocked else "🧭 00685L 趨勢輔助確認：20日斜率×R²轉強（供波段加分參考）",
                 "detail": f"現價 {s685['price']:.2f} > MA20({s685['ma20_p']:.2f})｜{trend_note}｜{prem_note}",
             })
 
-        # 12Y backtest-verified Rob Carver multi-horizon EWMAC regime flip (Sharpe 1.06 / Calmar 0.85 / -78% turnover)
         if ew685 is not None and ew685_p is not None and ew685 > 0.0 and ew685_p <= 0.0:
             alerts.append({
-                "level": 4, "key_suffix": "00685L:EWMAC_BULL", "code": "00685L",
-                "headline": "🛑 00685L Carver EWMAC翻正但溢價超標停手！" if prem_blocked else f"🟢 00685L Carver多週期EWMAC翻正 ({ew685:+.1f}｜12年正2 Sharpe 1.06 / Calmar 0.85)",
-                "detail": f"現價 {s685['price']:.2f}｜{trend_note}（低換手大波段趨勢啟動）｜{prem_note}",
+                "level": 3,
+                "key_suffix": "00685L:EWMAC_BULL:PREM_BLOCKED" if prem_blocked else "00685L:EWMAC_BULL",
+                "code": "00685L",
+                "blocked": prem_blocked,
+                "headline": "🛑 00685L Carver EWMAC翻正但溢價超標停手！" if prem_blocked else f"🧭 00685L 趨勢輔助確認：Carver多週期EWMAC翻正 ({ew685:+.1f})",
+                "detail": f"現價 {s685['price']:.2f}｜{trend_note}（低換手波段趨勢輔助）｜{prem_note}",
             })
 
         entry_cost = c685.get("entry_cost")
         if entry_cost:
             gain_pct = (s685["price"] / float(entry_cost) - 1.0) * 100.0
+            max_hold = int(c685.get("max_hold_trading_days", 25))
+            held_days = count_trading_days_since(c685.get("entry_date"), s685.get("dates"), s685.get("date"))
             if gain_pct <= c685.get("hard_stop_loss_pct", -10.0):
                 alerts.append({
                     "level": 5, "key_suffix": "00685L:HARD_STOP", "code": "00685L",
@@ -1085,6 +1191,12 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                     "level": 5, "key_suffix": "00685L:TP2_CLEAR", "code": "00685L",
                     "headline": f"💰 00685L 停利 2【全數清倉】({gain_pct:+.1f}%)",
                     "detail": f"現價 {s685['price']:.2f} vs 成本 {entry_cost}｜達停利目標或 0050 觸布林上軌({s50['bb_up_p']:.2f})",
+                })
+            elif c685.get("entry_date") and held_days >= max_hold:
+                alerts.append({
+                    "level": 5, "key_suffix": "00685L:TIME_STOP", "code": "00685L",
+                    "headline": f"⏰ 00685L 觸發 {max_hold} 日時間停損紅線（已持有 {held_days} 交易日｜報酬 {gain_pct:+.1f}%）！紀律離場",
+                    "detail": f"進場日 {c685['entry_date']}、現價 {s685['price']:.2f} vs 成本 {entry_cost}｜避免 2 倍槓桿長期橫盤波動耗損",
                 })
             elif gain_pct >= c685.get("tp1_gain_pct", 15.0) or (s685["ma20_p"] and s685["price"] >= s685["ma20_p"]):
                 alerts.append({
@@ -1346,40 +1458,155 @@ def send_ntfy(ntfy_cfg, title, message, priority=3, tags=None):
     raise RuntimeError("Neither NTFY_TOPIC nor APPRISE_URLS secret is configured")
 
 
+BUY_KEY_PATTERNS = (
+    "TIER_", "FLOOR", "TGT_", "V3_TRACK", "DD15", "DD20",
+    "V3_UPTREND", "V3_BOTTOM", "PANIC_REVERSAL", "ORANGE", "RED", "DEEP_DISCOUNT",
+)
+MACRO_HARD_BLOCK_PREFIXES = (
+    "00685L:V3_TRACK", "00685L:SLOPE_R2_TREND", "00685L:EWMAC_BULL",
+)
+MACRO_GUARD_PATTERNS = (
+    "0050:TIER_", "0050:DEEP_FLOOR_VOL", "0050:FLOOR_RSI", "0050:V4_FLOOR_RECLAIM_MA5",
+    "00713:TGT_", "00878:TGT_", ":DEEP_DISCOUNT", "VOO:DD15", "GLDM:V3_UPTREND_DIP",
+)
+MACRO_CRASH_NOTE_KEYS = (
+    "VOO:DD20", "IG_OAS:RED", "IG_OAS:ORANGE", "VIX_TERM:PANIC_REVERSAL",
+)
+
+
+def apply_macro_gates(alerts, daa_canary=None, vix_term=None):
+    """Gate risky buy signals when DAA Canary (2/2 red) or VIX/VIX3M (>=1.05 panic inversion) brakes are active.
+    - Leveraged 00685L entries: HARD-BLOCKED (never catch leveraged knives).
+    - Spot ETF / VOO -15% / GLDM dip buys: DOWNGRADED & guarded (never fire urgent Priority-5 buy).
+    - Extreme generational crash levels (VOO -20%, IG OAS Red/Orange): kept actionable with split-entry note.
+    - Stop-loss / take-profit / risk-off alerts: NEVER blocked.
+    """
+    daa_red = bool(daa_canary and daa_canary.get("bad", 0) >= 2)
+    vix_brake = bool(vix_term and vix_term.get("panic_brake"))
+    if not daa_red and not vix_brake:
+        return alerts
+
+    reasons = []
+    if daa_red:
+        reasons.append("DAA紅燈(2/2)")
+    if vix_brake:
+        ratio = vix_term.get("ratio")
+        reasons.append(f"VIX/VIX3M倒掛({ratio:.2f}≥1.05)" if ratio is not None else "VIX/VIX3M恐慌倒掛")
+    reason_str = "＋".join(reasons)
+
+    gated = []
+    for alert in alerts:
+        a = dict(alert)
+        ks = a.get("key_suffix", "")
+        if a.get("blocked"):
+            gated.append(a)
+            continue
+
+        if any(ks.startswith(p) for p in MACRO_HARD_BLOCK_PREFIXES):
+            a["level"] = 3
+            a["key_suffix"] = f"{ks}:MACRO_BLOCKED"
+            a["blocked"] = True
+            a["block_reason"] = reason_str
+            a["headline"] = f"🛑 [宏觀煞車攔截] {a['headline']}"
+            a["detail"] = f"煞車生效：{reason_str}｜槓桿標的嚴禁逆勢接刀｜原條件：{a['detail']}"
+        elif any(p in ks for p in MACRO_GUARD_PATTERNS):
+            a["level"] = 3
+            a["key_suffix"] = f"{ks}:MACRO_GUARD"
+            a["blocked"] = True
+            a["block_reason"] = reason_str
+            a["headline"] = f"🛡️ [煞車降級觀望] {a['headline']}"
+            a["detail"] = f"煞車生效：{reason_str}｜已自緊急買訊降級，建議待 VIX/VIX3M<0.98 或極小批限價｜{a['detail']}"
+        elif any(k in ks for k in MACRO_CRASH_NOTE_KEYS):
+            a["detail"] = f"{a['detail']}｜⚠️{reason_str}生效中，嚴守分批執行勿單筆歐印"
+        gated.append(a)
+    return gated
+
+
+def classify_alerts(actionable):
+    """Classify actionable alerts into genuine unblocked buy hits and overall max priority."""
+    buy_hits = [
+        a for a in actionable
+        if not a.get("blocked")
+        and ":PREM_BLOCKED" not in a.get("key_suffix", "")
+        and ":MACRO_BLOCKED" not in a.get("key_suffix", "")
+        and ":MACRO_GUARD" not in a.get("key_suffix", "")
+        and a.get("level", 0) >= 4
+        and any(k in a.get("key_suffix", "") for k in BUY_KEY_PATTERNS)
+    ]
+    max_prio = 5 if buy_hits else max([a.get("level", 3) for a in actionable] + [3])
+    return buy_hits, max_prio
+
+
+def _get_cached_macro(state, cache_key, ttl_minutes, fetch_fn, force_fresh=False):
+    """Cache non-sensitive public macro indicators (DAA / VIX term) across rapid 5-min intraday runs."""
+    cache = state.setdefault("macro_cache", {})
+    now_ts = time.time()
+    if not force_fresh:
+        entry = cache.get(cache_key)
+        if isinstance(entry, dict) and entry.get("ts") and (now_ts - float(entry["ts"])) <= ttl_minutes * 60:
+            return entry.get("data")
+    val = fetch_fn()
+    if val is not None:
+        cache[cache_key] = {"ts": now_ts, "data": val}
+    return val
+
+
 def main():
     parser = argparse.ArgumentParser(description="Secret-Backed Portfolio Signal Monitor")
     parser.add_argument("--mode", choices=["intraday", "us_intraday", "us_close", "daily", "test"], default="intraday")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--replay-date", default=None, help="Historical replay date (YYYY-MM-DD); forces dry-run & never sends NTFY")
     args = parser.parse_args()
+
+    replay_date = args.replay_date.strip() if args.replay_date else None
+    if replay_date:
+        datetime.strptime(replay_date, "%Y-%m-%d")  # validate format strictly
+        args.dry_run = True
 
     cfg = load_config()
     now_tw = datetime.now(TW_TZ)
-    today_str = now_tw.strftime("%Y-%m-%d")
-    today_ymd = now_tw.strftime("%Y%m%d")
-    time_str = now_tw.strftime("%Y-%m-%d %H:%M TST")
-    is_friday = (now_tw.weekday() == 4)
-    state = load_state()
+    if replay_date:
+        today_str = replay_date
+        today_ymd = replay_date.replace("-", "")
+        time_str = f"{replay_date} REPLAY"
+        is_friday = (datetime.strptime(replay_date, "%Y-%m-%d").weekday() == 4)
+        state = {"hashes": {}}
+    else:
+        today_str = now_tw.strftime("%Y-%m-%d")
+        today_ymd = now_tw.strftime("%Y%m%d")
+        time_str = now_tw.strftime("%Y-%m-%d %H:%M TST")
+        is_friday = (now_tw.weekday() == 4)
+        state = load_state()
+
+    hist_rng = "2y" if replay_date else "1y"
+    macro_rng = "2y" if replay_date else "6mo"
+    fx_rng = "2y" if replay_date else "3mo"
 
     # 1. Macro & FX
-    tnx_rows, _ = fetch_series(cfg["macro_symbols"]["US10Y"], "6mo")
+    tnx_rows, _ = fetch_series(cfg["macro_symbols"]["US10Y"], macro_rng)
+    tnx_rows = truncate_rows_to_date(tnx_rows, replay_date)
     tnx_snap = calc_snapshot(tnx_rows)
-    lqd_rows, _ = fetch_series(cfg["macro_symbols"]["IG_BOND_ETF"], "6mo")
-    ief_rows, _ = fetch_series(cfg["macro_symbols"]["UST_7_10Y_ETF"], "6mo")
-    oas_bps, oas_src = get_ig_oas(cfg, lqd_rows, ief_rows)
+    lqd_rows, _ = fetch_series(cfg["macro_symbols"]["IG_BOND_ETF"], macro_rng)
+    lqd_rows = truncate_rows_to_date(lqd_rows, replay_date)
+    ief_rows, _ = fetch_series(cfg["macro_symbols"]["UST_7_10Y_ETF"], macro_rng)
+    ief_rows = truncate_rows_to_date(ief_rows, replay_date)
+    oas_bps, oas_src = get_ig_oas(cfg, lqd_rows, ief_rows, cutoff_date=replay_date)
 
     fx_rates = {"TWD": 1.0}
     fx_alerts = []
     for cur, sym in cfg["fx_symbols"].items():
         if not sym:
             continue
-        rows, _ = fetch_series(sym, "3mo")
+        rows, _ = fetch_series(sym, fx_rng)
+        rows = truncate_rows_to_date(rows, replay_date)
         snap = calc_snapshot(rows)
         fx_rates[cur] = snap["price"]
         if (snap["z20"] is not None and abs(snap["z20"]) >= 2.0) or abs(snap["day_chg_pct"]) >= 1.2:
             direction = "急升" if snap["day_chg_pct"] >= 0 else "急貶"
             fx_alerts.append((cur, snap["price"], snap["day_chg_pct"], snap["z20"] or 0.0, direction))
 
-    twse_nav = fetch_twse_etf_nav()
+    twse_nav = {} if replay_date else fetch_twse_etf_nav()
+    tw_vol_mult = estimate_tw_intraday_vol_multiplier(now_tw) if (args.mode == "intraday" and not replay_date) else 1.0
 
     # Dynamic symbol maps from encrypted cfg (zero hardcoded symbols/prices)
     ref_by_code = {h["code"]: h.get("reference_price") for h in cfg.get("holdings", [])}
@@ -1388,8 +1615,11 @@ def main():
 
     def get_snap(code, sym, range_str="1y", ref=None):
         if sym not in yf_cache:
-            rows, _ = fetch_series(sym, range_str, ref_price=ref)
+            eff_range = "2y" if replay_date else range_str
+            rows, _ = fetch_series(sym, eff_range, ref_price=ref)
+            rows = truncate_rows_to_date(rows, replay_date)
             nav_info = twse_nav.get(code)
+            vol_mult = 1.0
             if nav_info and nav_info.get("market_price") and nav_info.get("date") == today_ymd:
                 live_p = float(nav_info["market_price"])
                 if rows and rows[-1]["date"] == today_str:
@@ -1398,13 +1628,17 @@ def main():
                     rows[-1]["adj"] *= ratio
                     rows[-1]["high"] = max(rows[-1]["high"], live_p)
                     rows[-1]["low"] = min(rows[-1]["low"], live_p)
+                    vol_mult = tw_vol_mult
                 elif rows and today_str > rows[-1]["date"]:
                     ratio = live_p / rows[-1]["close"] if rows[-1]["close"] else 1.0
+                    # Do NOT copy yesterday's volume into today's synthesized bar (prevents false 1.5x vol signals)
                     rows.append({
                         "date": today_str, "close": live_p, "adj": rows[-1]["adj"] * ratio,
-                        "high": live_p, "low": live_p, "vol": rows[-1]["vol"],
+                        "high": live_p, "low": live_p, "vol": 0.0,
                     })
-            yf_cache[sym] = calc_snapshot(rows)
+            elif args.mode == "intraday" and not replay_date and str(sym).endswith((".TW", ".TWO")) and rows and rows[-1]["date"] == today_str:
+                vol_mult = tw_vol_mult
+            yf_cache[sym] = calc_snapshot(rows, intraday_vol_mult=vol_mult)
         snaps[code] = yf_cache[sym]
         return snaps[code]
 
@@ -1423,13 +1657,13 @@ def main():
 
     if args.mode in ("intraday", "daily", "test"):
         for code, (sym, ref) in tw_targets.items():
-            get_snap(code, sym, "1y", ref)
+            get_snap(code, sym, hist_rng, ref)
     if args.mode in ("us_intraday", "us_close", "daily", "test"):
         for code, (sym, ref) in us_targets.items():
-            get_snap(code, sym, "1y", ref)
+            get_snap(code, sym, hist_rng, ref)
         for bond_code in ("00937B", "00933B"):
             if bond_code in tw_targets and bond_code not in snaps:
-                get_snap(bond_code, tw_targets[bond_code][0], "1y", tw_targets[bond_code][1])
+                get_snap(bond_code, tw_targets[bond_code][0], hist_rng, tw_targets[bond_code][1])
 
     holdings_twd = 0.0
     fund_alerts = []
@@ -1464,7 +1698,11 @@ def main():
 
     all_alerts.extend(fund_alerts)
 
-    daa_canary = fetch_daa_canary() if args.mode in ("us_close", "daily", "test") else None
+    # Fetch Macro Brakes (DAA Canary + VIX Term Structure) across ALL modes (cached during rapid intraday polls)
+    force_fresh_macro = bool(replay_date or args.mode in ("us_close", "daily", "test"))
+    daa_canary = _get_cached_macro(
+        state, "daa", 360, lambda: fetch_daa_canary(cutoff_date=replay_date), force_fresh=force_fresh_macro
+    )
     if daa_canary and daa_canary["bad"] >= 2:
         all_alerts.append({
             "level": 4, "key_suffix": "DAA_CANARY:RISK_OFF", "code": "DAA金絲雀",
@@ -1472,7 +1710,9 @@ def main():
             "detail": f"VWO {daa_canary['vwo_pct']:+.2f}% / AGG {daa_canary['agg_pct']:+.2f}%（15年回測 Calmar 0.50）｜暫緩抄底與正2加碼，新資金停泊 SGOV/短債",
         })
 
-    vix_term = fetch_vix_term_structure() if args.mode in ("us_intraday", "us_close", "daily", "test") else None
+    vix_term = _get_cached_macro(
+        state, "vix", 15, lambda: fetch_vix_term_structure(cutoff_date=replay_date), force_fresh=force_fresh_macro
+    )
     if vix_term:
         if vix_term["panic_brake"]:
             all_alerts.append({
@@ -1487,7 +1727,10 @@ def main():
                 "detail": f"近20日曾倒掛達 {vix_term['max_20d']:.3f} 今確認回落｜15年20次實測：VOO 6M/1Y勝率100%(均+13%/+21%)、0050 1Y均+36%",
             })
 
-    pct5y_items = fetch_fx_and_yield_percentiles(cfg) if args.mode in ("daily", "test") else []
+    # Apply Macro Gate BEFORE deduplication and classification so blocked/guarded buys never fire Priority-5
+    all_alerts = apply_macro_gates(all_alerts, daa_canary=daa_canary, vix_term=vix_term)
+
+    pct5y_items = fetch_fx_and_yield_percentiles(cfg) if (args.mode in ("daily", "test") and not replay_date) else []
     for item in pct5y_items:
         if item["kind"] != "fx":
             continue
@@ -1504,7 +1747,7 @@ def main():
                 "detail": f"5年區間 [{item['low_5y']:.4f}, {item['high_5y']:.4f}]｜歷史 >75% 後6M均值回歸偏貶，可評估分批減碼出逃",
             })
 
-    tsm_adr = fetch_tsm_adr_signal(fx_rates) if args.mode in ("us_close", "daily", "test") else None
+    tsm_adr = fetch_tsm_adr_signal(fx_rates) if (args.mode in ("us_close", "daily", "test") and not replay_date) else None
     if tsm_adr:
         if tsm_adr["tsm_chg_pct"] >= 3.0:
             all_alerts.append({
@@ -1518,6 +1761,24 @@ def main():
                 "headline": f"📉 TSM 隔夜急跌 ({tsm_adr['tsm_chg_pct']:+.2f}%)｜09:00台股料跳空開低，留意0050低接梯隊",
                 "detail": f"ADR折合NT${tsm_adr['adr_twd']:.0f} vs 2330({tsm_adr['tw2330_price']:.0f}) 溢價{tsm_adr['adr_prem_pct']:+.1f}%｜費半 {tsm_adr['sox_chg_pct']:+.2f}%（12年實測0050開盤跳空-1.34%，5日均反彈+0.78%）",
             })
+
+    if replay_date:
+        buy_hits, max_prio = classify_alerts(all_alerts)
+        if not IS_CI:
+            print(f"=== 歷史單日重播除錯報告 ({replay_date} | mode={args.mode}) ===")
+            print(f"債券燈號: {oas_lamp} | 美債10Y: {tnx_snap['price']:.2f}% (RSI14={tnx_snap['rsi14'] or 0:.1f})")
+            if daa_canary:
+                print(f"DAA金絲雀: {daa_canary['lamp']} (VWO {daa_canary['vwo_pct']:+.2f}% / AGG {daa_canary['agg_pct']:+.2f}%)")
+            if vix_term:
+                print(f"VIX期限結構: {vix_term['lamp']} (VIX {vix_term['vix']:.2f} / VIX3M {vix_term['vix3m']:.2f})")
+            print(f"總觸發訊號: {len(all_alerts)} 筆 | 有效購入條件符合: {len(buy_hits)} 筆 | 最高優先級: {max_prio}")
+            for a in sorted(all_alerts, key=lambda x: -x["level"]):
+                flag = f" [BLOCKED: {a.get('block_reason')}]" if a.get("blocked") else ""
+                print(f"  - [L{a['level']}] {a['key_suffix']}{flag}: {a['headline']}")
+                print(f"    {a['detail']}")
+        else:
+            print(f"[{time_str}] mode={args.mode} | status=replay_ok | alerts={len(all_alerts)} | buy_triggers={len(buy_hits)}")
+        return
 
     # Deduplicate using hashed keys (zero sensitive strings in alert_state.json)
     new_alerts = []
@@ -1541,8 +1802,7 @@ def main():
             save_state(state)
             return
 
-        buy_hits = [a for a in actionable if a["level"] >= 4 and any(k in a["key_suffix"] for k in ("TIER_", "FLOOR", "TGT_", "V3_TRACK", "DD15", "DD20", "V3_UPTREND", "V3_BOTTOM", "PANIC_REVERSAL", "ORANGE", "RED"))]
-        max_prio = 5 if buy_hits else max([a["level"] for a in actionable] + [3])
+        buy_hits, max_prio = classify_alerts(actionable)
         tag_lbl = {"intraday": "台股盤中", "us_intraday": "美股盤中", "us_close": "美股收盤"}[args.mode]
         if buy_hits:
             codes_str = "/".join(dict.fromkeys(a["code"] for a in buy_hits))
