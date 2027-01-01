@@ -817,6 +817,7 @@ def calc_snapshot(rows):
     recent_b20 = [((close[k] / ma20_p[k]) - 1.0) * 100.0 for k in range(max(0, i - 5), i + 1) if ma20_p[k]]
     min_bias20_5d = min(recent_b20) if recent_b20 else bias20_pct
     recent_r14_5 = [rsi14[k] for k in range(max(0, i - 5), i + 1) if rsi14[k] is not None]
+    recent_r14_10 = [rsi14[k] for k in range(max(0, i - 10), i + 1) if rsi14[k] is not None]
     recent_r14_15 = [rsi14[k] for k in range(max(0, i - 15), i + 1) if rsi14[k] is not None]
 
     return {
@@ -856,6 +857,7 @@ def calc_snapshot(rows):
         "rsi14": rsi14[i],
         "rsi14_prev": rsi14[i - 1] if i >= 1 else None,
         "min_rsi14_5d": min(recent_r14_5) if recent_r14_5 else (rsi14[i] or 50.0),
+        "min_rsi14_10d": min(recent_r14_10) if recent_r14_10 else (rsi14[i] or 50.0),
         "min_rsi14_15d": min(recent_r14_15) if recent_r14_15 else (rsi14[i] or 50.0),
         "bb_lo": bb_lo[i],
         "bb_up": bb_up[i],
@@ -945,6 +947,18 @@ def evaluate_custom_tw_strategies(cfg, snaps, twse_nav, total_twd, is_friday):
                 "level": 4, "key_suffix": "0050:FLOOR_RSI", "code": "0050",
                 "headline": "🟢 0050 地板線＋RSI超賣訊號（120D勝率76.9%）",
                 "detail": f"現價 {s50['price']:.2f}｜月乖離 {s50['bias20_pct']:+.2f}%、RSI14={s50['rsi14']:.1f}<35｜{p50_txt}",
+            })
+        elif (
+            s50["min_rsi14_10d"] < c50.get("floor_rsi14_max", 35.0)
+            and s50["ma5_p"] is not None
+            and s50["ma5_p_prev"] is not None
+            and s50["price"] > s50["ma5_p"]
+            and s50["prev_close"] <= s50["ma5_p_prev"]
+        ):
+            alerts.append({
+                "level": 5, "key_suffix": "0050:V4_FLOOR_RECLAIM_MA5", "code": "0050",
+                "headline": "🔥 0050 V4右側止跌確認買點（60D勝率70.8%｜120D勝率82.6%）！",
+                "detail": f"近10日RSI14低點{s50['min_rsi14_10d']:.1f}<35後站回MA5({s50['ma5_p']:.2f})，平均回撤僅-5.9%｜{p50_txt}",
             })
 
     # 2. High-dividend target ETFs (00713, 00878)

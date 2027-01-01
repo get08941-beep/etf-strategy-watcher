@@ -1,0 +1,81 @@
+name: Nightly 23:00 Adversarial Strategy Review
+
+on:
+  schedule:
+    # 每天晚上台灣時間 23:02 (UTC 15:02)，獨立 workflow 徹底避免與 monitor.yml 的美股盤中排程碰撞或被整點擁塞吞掉
+    - cron: '2 15 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-adversarial-review
+  cancel-in-progress: false
+
+jobs:
+  nightly-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup uv (fast cached dependency installer)
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: '3.12'
+          activate-environment: true
+          no-project: true
+          enable-cache: true
+          cache-dependency-glob: 'requirements.txt'
+
+      - name: Install Python modules (yfinance + apprise)
+        run: uv pip install -r requirements.txt
+
+      - name: Run 23:00 Pure-Quantitative Adversarial Review (V4, zero-leak CI logging)
+        uses: nick-fields/retry@v4.0.0
+        with:
+          timeout_minutes: 2
+          max_attempts: 2
+          retry_wait_seconds: 10
+          command: python3 adversarial_review.py
+        env:
+          PORTFOLIO_CONFIG_B64: ${{ secrets.PORTFOLIO_CONFIG_B64 }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          APPRISE_URLS: ${{ secrets.APPRISE_URLS }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+
+      - name: Notify on workflow failure (zero-leak)
+        if: failure()
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          APPRISE_URLS: ${{ secrets.APPRISE_URLS }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          run_url = os.environ.get("RUN_URL") or ""
+          title = "⚠️ 23:00 對抗式審查排程失敗"
+          msg = f"Nightly Adversarial Review 自動重試後仍失敗。\n請檢視紀錄：{run_url}"
+          try:
+              import monitor_portfolio as mp
+              mp.send_ntfy({}, title, msg, priority=4, tags=["rotating_light", "warning"])
+          except Exception:
+              topic = os.environ.get("NTFY_TOPIC", "").strip()
+              if topic:
+                  payload = json.dumps({
+                      "topic": topic, "title": title, "message": msg,
+                      "priority": 4, "tags": ["rotating_light", "warning"],
+                  }, ensure_ascii=False).encode("utf-8")
+                  headers = {"Content-Type": "application/json; charset=utf-8"}
+                  token = os.environ.get("NTFY_TOKEN", "").strip()
+                  if token:
+                      headers["Authorization"] = f"Bearer {token}"
+                  req = urllib.request.Request("https://ntfy.sh", data=payload, headers=headers, method="POST")
+                  urllib.request.urlopen(req, timeout=15)
+          PY
